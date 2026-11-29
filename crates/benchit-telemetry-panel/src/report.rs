@@ -500,8 +500,8 @@ mod tests {
     #[test]
     fn names_and_dirs() {
         assert_eq!(
-            file_name("gaming-001", Format::Csv, ExportRange::Days(7), 0),
-            "benchit-gaming-001-7d-19700101T000000Z.csv"
+            file_name("bench-host-01", Format::Csv, ExportRange::Days(7), 0),
+            "benchit-bench-host-01-7d-19700101T000000Z.csv"
         );
         assert!(file_name("a/b c", Format::Pdf, ExportRange::Hours(1), 0).starts_with("benchit-a_b_c-1h-"));
         assert!(file_name("", Format::Json, ExportRange::Hours(1), 0).starts_with("benchit-host-"));
