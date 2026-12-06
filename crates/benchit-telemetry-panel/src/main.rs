@@ -4,13 +4,14 @@
 //! `benchit-telemetry-core`) and seeds its sparklines from the history database.
 //! Left-drag moves, middle-click quits, right-click opens a menu: Compact (remembered), Hide,
 //! Copy stats, Export CSV / JSON and PDF report over 1h/24h/7d/30d (saved under
-//! `~/benchit-reports/`, see [`report`]) and Quit. A taskbar indicator ([`tray`]) shows the CPU
+//! `~/benchit-reports/`, see [`report`]), the cost per kWh (see [`energy`]) and Quit. A taskbar indicator ([`tray`]) shows the CPU
 //! and GPU temperatures, brings a hidden panel back on click, and carries the same menu;
 //! `benchit-panel --show` / `--hide` do the same from a shell. Hidden is never remembered.
 //! `benchit-panel --export csv|json|pdf [--range 24h]` writes the same files without a window.
 //! It runs on X11 (XWayland under GNOME) because Wayland clients cannot position windows, and
 //! renders with Mesa software GL so it never touches a benchmark GPU (`BENCHIT_PANEL_GPU=1`
 //! opts out).
+mod energy;
 mod gui;
 mod layout;
 mod menu;
@@ -241,6 +242,10 @@ struct Panel {
     tray_rx: Option<mpsc::Receiver<tray::Cmd>>,
     /// Last view pushed to the indicator.
     tray_view: tray::View,
+    /// Energy and cost figures, refreshed in the background.
+    energy: energy::Energy,
+    /// Cost per kWh text box in the menu.
+    cost_edit: menu::CostEdit,
 }
 
 impl Panel {
@@ -251,6 +256,7 @@ impl Panel {
             rec: f.rec.as_ref(),
             age: (timefmt::now_f64() - f.snapshot.ts as f64).max(0.0),
             clock: self.clock.clone(),
+            energy: self.energy.report.as_ref(),
         })
     }
 
@@ -351,6 +357,14 @@ impl Panel {
                 self.job = Some(rx);
                 self.say(format!("writing {} ({})...", format.ext(), range.tag()));
             }
+            menu::Action::SetCost => match energy::save_cost(&self.dir, &self.cost_edit.text) {
+                Ok(v) => {
+                    self.cost_edit.text = format!("{v}");
+                    self.energy.invalidate();
+                    self.say(format!("cost set to ${v}/kWh"));
+                }
+                Err(e) => self.say(format!("cost not saved: {e}")),
+            },
             menu::Action::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
         }
     }
@@ -390,6 +404,13 @@ impl Panel {
             self.set_hidden(ctx, true);
         }
         self.poll_job();
+        if let Some(e) = self.energy.poll() {
+            eprintln!("benchit-panel: energy: {e}");
+        }
+        if self.snapshot.is_none() && self.energy.due() {
+            let ctx = ctx.clone();
+            self.energy.start(&self.dir, move || ctx.request_repaint());
+        }
         if self.last_tick.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
             self.last_tick = Some(Instant::now());
             self.refresh();
@@ -509,7 +530,10 @@ impl eframe::App for Panel {
         if secondary {
             self.menu = match self.menu {
                 Some(_) => None,
-                None => Some((pointer.unwrap_or(Pos2::new(MARGIN, MARGIN)), None)),
+                None => {
+                    self.cost_edit.text = format!("{}", self.energy.cost());
+                    Some((pointer.unwrap_or(Pos2::new(MARGIN, MARGIN)), None))
+                }
             };
         }
         if escape {
@@ -598,7 +622,7 @@ impl eframe::App for Panel {
             let size = last.map_or(Vec2::new(menu::MENU_W, menu::MENU_H), |r| r.size());
             let pos = menu::place(at, size, Vec2::new(W, self.height), 8.0);
             let busy = self.job.is_some();
-            let (picked, rect) = menu::show(ctx, pos, self.compact, busy);
+            let (picked, rect) = menu::show(ctx, pos, self.compact, busy, &mut self.cost_edit);
             if let Some(m) = self.menu.as_mut() {
                 m.1 = Some(rect);
             }
@@ -742,7 +766,14 @@ fn main() -> Result<()> {
         tray: None,
         tray_rx: None,
         tray_view: Default::default(),
+        energy: Default::default(),
+        cost_edit: Default::default(),
     };
+    if panel.snapshot.is_some() {
+        // one frame, no worker: have the figures before it is drawn
+        panel.energy.load_now(&panel.dir);
+        panel.cost_edit.text = format!("{}", panel.energy.cost());
+    }
     if args.menu && panel.snapshot.is_some() {
         panel.menu = Some((Pos2::new(40.0, 60.0), None));
     }
@@ -835,6 +866,8 @@ mod tests {
             tray: None,
             tray_rx: None,
             tray_view: Default::default(),
+            energy: Default::default(),
+            cost_edit: Default::default(),
         }
     }
 

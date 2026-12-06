@@ -15,6 +15,7 @@
 pub mod amdgpu;
 pub mod collect;
 pub mod cpupower;
+pub mod energy;
 pub mod gpu;
 pub mod model;
 pub mod npu;

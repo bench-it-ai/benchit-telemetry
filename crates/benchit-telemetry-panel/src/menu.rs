@@ -1,4 +1,5 @@
-//! Right-click context menu: Compact, Hide, Copy stats, Export CSV / JSON, PDF report, Quit.
+//! Right-click context menu: Compact, Hide, Copy stats, Export CSV / JSON, PDF report, cost per
+//! kWh, Quit.
 //!
 //! The panel window is only as large as its content, so the menu is drawn inside it (an egui
 //! `Area`) and the window grows while the menu is open. Sub-menus would need room outside the
@@ -15,13 +16,21 @@ pub enum Action {
     Hide,
     CopyStats,
     Export(Format, ExportRange),
+    /// Save the typed cost per kWh (the text lives in [`CostEdit`]).
+    SetCost,
     Quit,
 }
 
 /// Width of the menu.
 pub const MENU_W: f32 = 268.0;
 /// Height the window needs for the menu (rows plus frame), used before the first measured frame.
-pub const MENU_H: f32 = 236.0;
+pub const MENU_H: f32 = 268.0;
+
+/// The cost-per-kWh text box in the menu.
+#[derive(Debug, Clone, Default)]
+pub struct CostEdit {
+    pub text: String,
+}
 
 /// Top-left corner for a menu of `size` opened at `click`, kept inside a `window`-sized area
 /// (`margin` from every edge where possible).
@@ -48,8 +57,9 @@ pub fn style(ctx: &egui::Context) {
 }
 
 /// Draw the menu at `pos`. Returns the picked action (if any) and the menu's rectangle.
-/// `busy` disables the export rows while an export is being written.
-pub fn show(ctx: &egui::Context, pos: Pos2, compact: bool, busy: bool) -> (Option<Action>, Rect) {
+/// `busy` disables the export rows while an export is being written. `cost` is the text box
+/// for the cost per kWh; the caller validates and saves it on [`Action::SetCost`].
+pub fn show(ctx: &egui::Context, pos: Pos2, compact: bool, busy: bool, cost: &mut CostEdit) -> (Option<Action>, Rect) {
     let mut act = None;
     let resp = egui::Area::new(egui::Id::unique("bt-context-menu"))
         .order(egui::Order::Foreground)
@@ -86,6 +96,15 @@ pub fn show(ctx: &egui::Context, pos: Pos2, compact: bool, busy: bool) -> (Optio
                     });
                 }
                 ui.label(RichText::new("saved to ~/benchit-reports").size(10.5).color(crate::gui::color(DIM)));
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Cost per kWh  $");
+                    let edit = ui.add(egui::TextEdit::singleline(&mut cost.text).desired_width(50.0));
+                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.button("Set").clicked() || enter {
+                        act = Some(Action::SetCost);
+                    }
+                });
                 ui.separator();
                 if item(ui, "Quit panel", "middle-click") {
                     act = Some(Action::Quit);
@@ -139,7 +158,8 @@ mod tests {
         style(&ctx);
         let at = Pos2::new(40.0, 40.0);
         let mut rect = Rect::NOTHING;
-        pass(&ctx, vec![], |ctx| rect = show(ctx, at, false, busy).1);
+        let mut cost = CostEdit { text: "0.6".into() };
+        pass(&ctx, vec![], |ctx| rect = show(ctx, at, false, busy, &mut cost).1);
         assert!(rect.width() > 200.0 && rect.height() > 150.0, "{rect:?}");
         let mut got = HashSet::new();
         let mut y = rect.min.y + 2.0;
@@ -155,7 +175,7 @@ mod tests {
                 };
                 for ev in [egui::Event::PointerMoved(p), button(true), button(false)] {
                     pass(&ctx, vec![ev], |ctx| {
-                        if let (Some(a), _) = show(ctx, at, false, busy) {
+                        if let (Some(a), _) = show(ctx, at, false, busy, &mut cost) {
                             got.insert(format!("{a:?}"));
                         }
                     });
@@ -170,14 +190,15 @@ mod tests {
     #[test]
     fn every_item_is_clickable() {
         let got = reachable(false);
-        let mut want: Vec<Action> = vec![Action::ToggleCompact, Action::Hide, Action::CopyStats, Action::Quit];
+        let mut want: Vec<Action> =
+            vec![Action::ToggleCompact, Action::Hide, Action::CopyStats, Action::SetCost, Action::Quit];
         for f in Format::ALL {
             for r in ExportRange::MENU {
                 want.push(Action::Export(f, r));
             }
         }
         let want: HashSet<String> = want.iter().map(|a| format!("{a:?}")).collect();
-        assert_eq!(want.len(), 16);
+        assert_eq!(want.len(), 17);
         assert_eq!(got, want);
     }
 

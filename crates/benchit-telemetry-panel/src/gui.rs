@@ -185,6 +185,25 @@ impl Canvas for Gui<'_> {
             self.painter.add(Shape::line(seg, stroke));
         }
     }
+
+    fn bars(&mut self, x: f32, y: f32, w: f32, h: f32, vals: &[f32], c: Rgb) {
+        self.painter
+            .line_segment([Pos2::new(x, y + h + 0.5), Pos2::new(x + w, y + h + 0.5)], Stroke::new(1.0, color(LINE)));
+        let hi = vals.iter().copied().fold(0.0f32, f32::max);
+        if vals.is_empty() || hi <= 0.0 {
+            return;
+        }
+        let slot = w / vals.len() as f32;
+        let fill = color(c).gamma_multiply(0.8);
+        for (i, v) in vals.iter().enumerate() {
+            let bh = (v.max(0.0) / hi * h).max(1.0);
+            let r = Rect::from_min_size(
+                Pos2::new(x + i as f32 * slot + 0.5, y + h - bh),
+                Vec2::new((slot - 1.5).max(1.0), bh),
+            );
+            self.painter.rect_filled(r, 0.0, fill);
+        }
+    }
 }
 
 /// Window chrome: translucent background, border and corner brackets.

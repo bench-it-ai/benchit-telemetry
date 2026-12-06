@@ -5,7 +5,8 @@
 `benchit-telemetry daemon --listen` / `serve` start an **unauthenticated** JSON API. Anything that
 can reach it can read the hostname, CPU/GPU models, filesystem mount paths (which reveal `$HOME`),
 the name of the largest process, and the command lines of benchmark marks, and, unless the API
-runs with `--read-only`, create and close marks.
+runs with `--read-only`, create and close marks and change the cost-per-kWh setting
+(`PUT /api/v1/settings`, one number from 0 to 100).
 
 Built-in defenses (see `crates/benchit-telemetry/src/api.rs`):
 
