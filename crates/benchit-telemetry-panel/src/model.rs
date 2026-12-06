@@ -17,6 +17,8 @@ pub struct Model<'a> {
     pub age: f64,
     /// Local wall clock, e.g. `08:12:03 PST`.
     pub clock: String,
+    /// Energy and cost over the last 24h, 7d and 30d, and the 24 hour forecast.
+    pub energy: Option<&'a benchit_telemetry_core::energy::EnergyReport>,
 }
 
 impl Model<'_> {
@@ -189,7 +191,7 @@ mod tests {
     #[test]
     fn uptime_format() {
         let s = Snapshot { uptime_s: Some(90_061.0), ..Default::default() };
-        let m = Model { snap: &s, rec: None, age: 0.0, clock: String::new() };
+        let m = Model { snap: &s, rec: None, age: 0.0, clock: String::new(), energy: None };
         assert_eq!(m.uptime_text(), "T+ 1d 01:01:01");
     }
 }

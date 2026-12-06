@@ -84,6 +84,8 @@ pub trait Canvas {
     /// Sparkline in the box `(x, y, w, h)`; `data` is oldest first, right-aligned.
     #[allow(clippy::too_many_arguments)]
     fn spark(&mut self, x: f32, y: f32, w: f32, h: f32, data: &[Option<f32>], lo: Option<f32>, hi: Option<f32>, c: Rgb);
+    /// Bar chart filling the box `(x, y, w, h)`: one bar per value, scaled from 0 to the largest.
+    fn bars(&mut self, x: f32, y: f32, w: f32, h: f32, vals: &[f32], c: Rgb);
 }
 
 pub fn lvl(v: Option<f64>, warn: f64, crit: f64, invert: bool) -> Rgb {
@@ -114,6 +116,26 @@ fn rate(v: Option<f64>) -> String {
         None => "--".into(),
         Some(x) if x >= 100.0 => format!("{x:.0}"),
         Some(x) if x >= 1.0 => format!("{x:.1}"),
+        Some(x) => format!("{x:.2}"),
+    }
+}
+
+/// Dollars: `$2.88`, `$1,234`, `<$0.01` for a tiny positive amount.
+pub fn money(v: Option<f64>) -> String {
+    match v {
+        None => "--".into(),
+        Some(x) if x > 0.0 && x < 0.005 => "<$0.01".into(),
+        Some(x) if x >= 1000.0 => format!("${}", group(x.round() as i64)),
+        Some(x) => format!("${x:.2}"),
+    }
+}
+
+/// Kilowatt-hours with about three significant digits.
+pub fn kwh(v: Option<f64>) -> String {
+    match v {
+        None => "--".into(),
+        Some(x) if x >= 100.0 => format!("{x:.0}"),
+        Some(x) if x >= 10.0 => format!("{x:.1}"),
         Some(x) => format!("{x:.2}"),
     }
 }
@@ -481,6 +503,61 @@ pub fn render<C: Canvas>(c: &mut C, m: &Model, h: &Hist, compact: bool) -> f32 {
         y = yy;
     }
 
+    // Energy and cost from the stored power samples: hidden until a window has usable data
+    if let Some(e) = m.energy.filter(|e| e.windows.iter().any(|w| w.kwh.is_some())) {
+        r.c.hline(y);
+        y += 10.0;
+        let rate_txt = format!("${:.2}/kWh", e.cost_per_kwh);
+        y = r.section(y, "energy  ·  est. cost", Some((&rate_txt, DIM, Face::Mono)));
+        let mut yy = y;
+        for (i, w) in e.windows.iter().take(3).enumerate() {
+            let mut label = format!("{} · {}", w.label, money(w.cost));
+            if w.coverage_pct < 99.5 {
+                label.push_str(&format!(" · {:.0}%", w.coverage_pct));
+            }
+            yy = r.readout(i, y, &label, &kwh(w.kwh), "kWh", FG, 16.0).max(yy);
+        }
+        y = yy;
+        if !compact {
+            let f = &e.forecast;
+            let line = match (f.kwh, f.cost) {
+                (Some(k), Some(c)) => format!("NEXT 24H  {} kWh  {}", kwh(Some(k)), money(Some(c))),
+                _ => "NEXT 24H  not enough data".to_string(),
+            };
+            let lw = r.c.text(PAD, y, &line, &Style::new(6.5, FG).face(Face::Mono).raw().max(IW * 0.6));
+            if let (Some(hi), Some(lo)) =
+                (f.hours.iter().map(|h| h.w).max_by(f64::total_cmp), f.hours.iter().map(|h| h.w).min_by(f64::total_cmp))
+            {
+                let range = format!("{lo:.0}-{hi:.0} W per hour");
+                r.c.text(W - PAD, y, &range, &Style::new(6.5, DIM).face(Face::Mono).raw().right().max(IW - lw - 10.0));
+            }
+            y += 14.0;
+            if !f.hours.is_empty() {
+                let watts: Vec<f32> = f.hours.iter().map(|h| h.w as f32).collect();
+                r.c.bars(PAD, y, IW, 22.0, &watts, OK);
+                y += 30.0;
+            }
+            r.c.text(PAD, y, &f.method, &Style::new(6.5, DIM).face(Face::Mono).raw().max(IW));
+            y += 14.0;
+            let cov: Vec<String> = e.windows.iter().map(|w| format!("{} {:.0}%", w.label, w.coverage_pct)).collect();
+            let cov = format!("data coverage  {}", cov.join("  "));
+            r.c.text(PAD, y, &cov, &Style::new(6.5, DIM).face(Face::Mono).raw().max(IW));
+            y += 14.0;
+            if let Some(w) = e.windows.iter().rev().find(|w| w.partial && w.note.is_some()) {
+                let note = format!("{}: {}", w.label, w.note.as_deref().unwrap_or_default());
+                r.c.text(PAD, y, &note, &Style::new(6.5, DIM).face(Face::Mono).raw().max(IW));
+                y += 14.0;
+            }
+            r.c.text(
+                PAD,
+                y,
+                "cpu + gpu power only, not wall power",
+                &Style::new(6.5, DIM).face(Face::Mono).raw().max(IW),
+            );
+            y += 14.0;
+        }
+    }
+
     // footer
     let flags = s.flags.join(" ");
     let mut fw = 0.0;
@@ -532,6 +609,7 @@ impl Canvas for Measure {
     fn dot(&mut self, _: f32, _: f32, _: f32, _: Rgb) {}
     #[allow(clippy::too_many_arguments)]
     fn spark(&mut self, _: f32, _: f32, _: f32, _: f32, _: &[Option<f32>], _: Option<f32>, _: Option<f32>, _: Rgb) {}
+    fn bars(&mut self, _: f32, _: f32, _: f32, _: f32, _: &[f32], _: Rgb) {}
 }
 
 #[cfg(test)]
@@ -540,7 +618,7 @@ mod tests {
     use benchit_telemetry_core::model::*;
 
     fn model(snap: &Snapshot) -> Model<'_> {
-        Model { snap, rec: None, age: 1.0, clock: "08:00:00 PST".into() }
+        Model { snap, rec: None, age: 1.0, clock: "08:00:00 PST".into(), energy: None }
     }
 
     fn snap(gpus: usize) -> Snapshot {
@@ -582,7 +660,7 @@ mod tests {
 
     /// Canvas that records every text drawn.
     #[derive(Default)]
-    struct Rec(Vec<String>);
+    struct Rec(Vec<String>, usize);
     impl Canvas for Rec {
         fn text(&mut self, _: f32, _: f32, s: &str, st: &Style) -> f32 {
             self.0.push(s.to_string());
@@ -596,6 +674,9 @@ mod tests {
         fn dot(&mut self, _: f32, _: f32, _: f32, _: Rgb) {}
         #[allow(clippy::too_many_arguments)]
         fn spark(&mut self, _: f32, _: f32, _: f32, _: f32, _: &[Option<f32>], _: Option<f32>, _: Option<f32>, _: Rgb) {
+        }
+        fn bars(&mut self, _: f32, _: f32, _: f32, _: f32, vals: &[f32], _: Rgb) {
+            self.1 = vals.len();
         }
     }
 
@@ -678,5 +759,76 @@ mod tests {
         s.est_total_w = Some(50.0);
         s.gpu_total_w = Some(50.0);
         assert!(texts(&s).join("|").contains("gpus only"));
+    }
+
+    fn energy_report() -> benchit_telemetry_core::energy::EnergyReport {
+        use benchit_telemetry_core::energy::{report, PowerSeries};
+        let now = 8 * 86_400;
+        let pts = (0..=now / 10).map(|i| (i * 10, 200.0)).collect();
+        report(&PowerSeries::new(pts, 30), now, 0.60, Some(30))
+    }
+
+    fn energy_texts(
+        e: Option<&benchit_telemetry_core::energy::EnergyReport>,
+        compact: bool,
+    ) -> (Vec<String>, usize, f32) {
+        let s = snap(0);
+        let m = Model { energy: e, ..model(&s) };
+        let mut c = Rec::default();
+        let h = render(&mut c, &m, &Hist::default(), compact);
+        (c.0, c.1, h)
+    }
+
+    #[test]
+    fn energy_section_shows_windows_cost_forecast_and_method() {
+        let e = energy_report();
+        let (t, bars, _) = energy_texts(Some(&e), false);
+        let all = t.join("|");
+        assert!(all.contains("energy  ·  est. cost") && all.contains("$0.60/kWh"), "{all}");
+        // 200 W for a day is 4.80 kWh, $2.88; for 7 days 33.6 kWh, $20.16
+        assert!(all.contains("24h · $2.88|4.80"), "{all}");
+        assert!(all.contains("7d · $20.16|33.6"), "{all}");
+        // 8 days of data in a 30 day window: coverage is shown
+        assert!(all.contains("30d · $") && all.contains("data coverage  24h 100%  7d 100%  30d"), "{all}");
+        assert!(all.contains("NEXT 24H  4.80 kWh  $2.88"), "{all}");
+        assert!(all.contains("Hourly profile of last 7 days"), "{all}");
+        assert!(all.contains("30d: data covers only the last 8.0 days (retention keeps 30 days)"), "{all}");
+        assert!(all.contains("200-200 W per hour"), "{all}");
+        assert!(all.contains("not wall power"), "{all}");
+        assert_eq!(bars, 24, "one bar per forecast hour");
+    }
+
+    #[test]
+    fn energy_section_is_hidden_without_data_and_short_in_compact() {
+        let (t, _, base) = energy_texts(None, false);
+        assert!(!t.join("|").contains("energy"));
+        let empty = benchit_telemetry_core::energy::report(
+            &benchit_telemetry_core::energy::PowerSeries::new(Vec::new(), 30),
+            1000,
+            0.6,
+            None,
+        );
+        let (t, _, h) = energy_texts(Some(&empty), false);
+        assert!(!t.join("|").contains("energy") && h == base);
+        let e = energy_report();
+        let (full, _, hf) = energy_texts(Some(&e), false);
+        let (comp, bars, hc) = energy_texts(Some(&e), true);
+        assert!(comp.join("|").contains("24h · $2.88") && !comp.join("|").contains("NEXT 24H"));
+        assert_eq!(bars, 0);
+        assert!(hc > energy_texts(None, true).2 && hc < hf, "{hc} {hf}");
+        assert!(full.len() > comp.len());
+    }
+
+    #[test]
+    fn money_and_kwh_formats() {
+        assert_eq!(money(Some(2.884)), "$2.88");
+        assert_eq!(money(Some(0.001)), "<$0.01");
+        assert_eq!(money(Some(0.0)), "$0.00");
+        assert_eq!(money(Some(1234.4)), "$1,234");
+        assert_eq!(money(None), "--");
+        assert_eq!(
+            (kwh(Some(4.8)), kwh(Some(33.64)), kwh(Some(240.4)), kwh(None)),
+            ("4.80".into(), "33.6".into(), "240".into(), "--".into())
+        );
     }
 }

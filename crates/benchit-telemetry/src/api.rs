@@ -219,7 +219,9 @@ pub fn router(state: AppState) -> Router {
     let v1 = data_routes()
         .route("/health", get(health))
         .route("/marks", get(marks_v1).post(mark_start))
-        .route("/marks/end", post(mark_end));
+        .route("/marks/end", post(mark_end))
+        .route("/energy", get(energy))
+        .route("/settings", get(settings_get).put(settings_put));
     Router::new()
         .route("/", get(index))
         .route("/health", get(health))
@@ -260,6 +262,7 @@ async fn index() -> Json<Value> {
             "GET /api/v1/gpus?from=-1h&to=now&idx=0&step=60",
             "GET /api/v1/nvme?from=-1h&to=now&step=60", "GET /api/v1/npus?from=-1h&to=now&step=60",
             "GET /api/v1/summary?from=-15m&to=now | ?mark=NAME", "GET /api/v1/fields",
+            "GET /api/v1/energy", "GET /api/v1/settings", "PUT /api/v1/settings {\"cost_per_kwh\":0.6}",
             "GET /api/v1/marks?limit=50", "POST /api/v1/marks {\"name\":..}",
             "POST /api/v1/marks/end {\"name\":..} | {\"id\":..}",
             "(deprecated aliases: /metrics/* and /marks*)"
@@ -441,6 +444,51 @@ async fn fields() -> Json<Value> {
         "samples": store::SAMPLE_FIELDS, "samples_text": store::SAMPLE_TEXT_FIELDS, "gpus": store::GPU_FIELDS,
         "nvme": store::NVME_FIELDS, "npus": store::NPU_FIELDS
     }))
+}
+
+/// `/api/v1/energy`: energy and cost for the last 24 hours, 7 days and 30 days, and the 24 hour
+/// forecast. Dollar figures use the saved cost per kWh.
+async fn energy(State(st): State<AppState>) -> ApiResult<Value> {
+    let st2 = st.clone();
+    let v = blocking(&st, move || {
+        let s = Store::open_readonly(&st2.db)?;
+        serde_json::to_value(s.energy_report(timefmt::now())?).map_err(|e| ApiError::Internal(e.into()))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+fn settings_json(cost: f64) -> Value {
+    json!({ "cost_per_kwh": cost, "default_cost_per_kwh": benchit_telemetry_core::energy::DEFAULT_COST_PER_KWH })
+}
+
+/// `GET /api/v1/settings`: the saved settings (cost per kWh, default 0.60).
+async fn settings_get(State(st): State<AppState>) -> ApiResult<Value> {
+    let st2 = st.clone();
+    let v = blocking(&st, move || {
+        let s = Store::open_readonly(&st2.db)?;
+        Ok(settings_json(s.cost_per_kwh()?))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsBody {
+    cost_per_kwh: f64,
+}
+
+/// `PUT /api/v1/settings {"cost_per_kwh": 0.42}`: save the cost per kWh in the database.
+async fn settings_put(State(st): State<AppState>, Json(b): Json<SettingsBody>) -> ApiResult<Value> {
+    require_writable(&st)?;
+    let st2 = st.clone();
+    let v = blocking(&st, move || {
+        let s = Store::open(&st2.db)?;
+        Ok(settings_json(s.set_cost_per_kwh(b.cost_per_kwh)?))
+    })
+    .await?;
+    Ok(Json(v))
 }
 
 #[derive(Deserialize)]

@@ -208,6 +208,9 @@ Stable paths live under `/api/v1`; `/metrics/*` and `/marks*` remain as deprecat
 | GET | `/nvme?from=-1h&step=60` | stored per-drive NVMe temperatures (`composite_c`, `sensors_json`) |
 | GET | `/npus?from=-1h&step=60` | stored NPU samples (`busy_pct`, `mhz`, `max_mhz`, `power_w`, `mem_used_mb`) |
 | GET | `/summary?from=-15m` or `?mark=NAME` | min/avg/p95/max per metric, `energy_est_wh` (+ `energy_sources`, `coverage_s`), per-GPU stats |
+| GET | `/energy` | energy and cost for the last 24h, 7d and 30d, and the 24 hour forecast (below) |
+| GET | `/settings` | `{cost_per_kwh, default_cost_per_kwh}` |
+| PUT | `/settings` `{"cost_per_kwh": 0.42}` | save the cost per kWh (0 to 100; 400 otherwise; 403 with `--read-only`) |
 | GET | `/fields` | queryable field names |
 | GET | `/marks?limit=50` | `{count, marks}` (the legacy `/marks` returns a bare array) |
 | POST | `/marks` `{"name": "...", "cmd": "..."}` | start a mark (403 with `--read-only`) |
@@ -226,6 +229,30 @@ package power when a package source is available; otherwise GPUs only. `energy_s
 trapezoid rule, and skips any gap longer than three sample intervals (daemon stopped, machine
 suspended) instead of interpolating across it; `coverage_s` is the time actually integrated.
 `platform_energy_est_wh` does the same for whole-platform `platform_w` where RAPL `psys` exists.
+
+### Energy, cost and forecast
+
+`GET /api/v1/energy` returns three trailing windows (`24h`, `7d`, `30d`), a forecast and the cost
+per kWh used for every dollar figure (default `0.60`; change it with `PUT /api/v1/settings`, or
+in the panel menu). The setting is stored in the database `meta` table (`cost_per_kwh`), so it
+survives restarts and is shared by the API and the panel.
+
+Each window has `kwh`, `cost`, `avg_w`, `covered_s`, `coverage_pct`, `data_from`, `partial` and a
+plain-text `note`. The energy is the same trapezoid integral of `est_total_w` as `/summary`, with
+the same gap rule: a span between two samples longer than three sample intervals is skipped, never
+interpolated. `coverage_pct` is the share of the whole window that was integrated, so a window with
+gaps, or one that starts before the data does, reports less energy and says so. The 30 day window
+is limited by retention (`--retain-days`, default 30, pruned hourly) and by how long the logger has
+run. `est_total_w` is CPU package power plus discrete GPU board power: it leaves out memory, fans,
+drives and the display, so it is below what a wall meter reads.
+
+The forecast covers the 24 hours after the request. For each hour it averages the same hour on the
+last 7 days (an hour counts when at least half of it has samples), then blends 70% of that profile
+with 30% of the last 6 hours' average. An hour with no history uses the 6 hour average, and with no
+recent data either, the average of the last 7 days. With under a day of history the profile is
+skipped and the 6 hour average is held flat; with under half an hour of data there is no forecast
+(`kind: "none"`). `forecast.method` names the method in one line, `forecast.hours` has the per-hour
+watts and kWh, and `forecast.note` flags thin history.
 
 ## Database schema (v3)
 
@@ -260,7 +287,7 @@ max_mhz, power_w, mem_used_mb, fw_version`. Both stay empty on hosts without the
 
 `marks`: `id, host, name, t_start, t_end, cmd, exit_code, note`.
 `samples_wide`: view with `local_time`, all `samples` columns, and `gpu0_*` … `gpu3_*` columns.
-`meta`: `schema_version`, `retain_days`, `sample_interval_s`.
+`meta`: `schema_version`, `retain_days`, `sample_interval_s`, `cost_per_kwh` (set by the first `PUT /settings`).
 
 The schema version is `PRAGMA user_version` (v1 = first release, v2 adds the `marks(name, id)`
 index and the four-GPU view, v3 adds the NVMe/NPU tables and the nullable columns above; old rows
@@ -306,6 +333,12 @@ WHERE m.name = 'llama-bench' GROUP BY g.idx;
     rows); the PDF report (A4, built-in fonts, generated in Rust by `printpdf`) has the current
     snapshot, the summary tables per metric and GPU, and charts of power, temperature,
     utilization and memory;
+  * **Cost per kWh** is a text box in the menu (default 0.60). **Set** (or Enter) saves it to the
+    database, so the API and the panel agree. The panel's **energy** section shows kWh and cost
+    for the last 24h, 7d and 30d with the data coverage, then the next-24-hour forecast with an
+    hourly chart and the method in one line (see *Energy, cost and forecast*). It is hidden until
+    there are power samples, and compact mode shows the three windows only. The figures are
+    recomputed every two minutes on a background thread;
   * **Quit panel** closes the panel (the logger keeps running).
 
   **Taskbar indicator.** The panel also registers a StatusNotifierItem (the KDE/AppIndicator

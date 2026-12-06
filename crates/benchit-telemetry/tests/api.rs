@@ -386,3 +386,76 @@ async fn saturated_query_slots_answer_503_immediately() {
     let (c, _) = call(app, get("/health")).await;
     assert_eq!(c, StatusCode::OK);
 }
+
+fn put(uri: &str, body: &str) -> Request<Body> {
+    Request::put(uri).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()
+}
+
+#[tokio::test]
+async fn settings_default_save_and_validate() {
+    let (_d, st) = setup();
+    let app = router(st);
+    let (c, v) = call(app.clone(), get("/api/v1/settings")).await;
+    assert_eq!(
+        (c, v["cost_per_kwh"].as_f64(), v["default_cost_per_kwh"].as_f64()),
+        (StatusCode::OK, Some(0.6), Some(0.6))
+    );
+
+    let (c, v) = call(app.clone(), put("/api/v1/settings", r#"{"cost_per_kwh": 0.42}"#)).await;
+    assert_eq!((c, v["cost_per_kwh"].as_f64()), (StatusCode::OK, Some(0.42)));
+    let (_, v) = call(app.clone(), get("/api/v1/settings")).await;
+    assert_eq!(v["cost_per_kwh"].as_f64(), Some(0.42));
+
+    for body in [r#"{"cost_per_kwh": -1}"#, r#"{"cost_per_kwh": 1000}"#] {
+        let (c, v) = call(app.clone(), put("/api/v1/settings", body)).await;
+        assert_eq!(c, StatusCode::BAD_REQUEST, "{body}");
+        assert!(v["error"].as_str().unwrap().contains("cost_per_kwh"));
+    }
+    for body in [r#"{}"#, r#"{"cost_per_kwh": "high"}"#, r#"{"cost_per_kwh": 1, "extra": 2}"#] {
+        let (c, _) = call(app.clone(), put("/api/v1/settings", body)).await;
+        assert!(c.is_client_error(), "{body}: {c}");
+    }
+    // a PUT without a JSON content type is refused, like the POST endpoints
+    let plain = Request::put("/api/v1/settings").body(Body::from(r#"{"cost_per_kwh": 9}"#)).unwrap();
+    let (c, _) = call(app.clone(), plain).await;
+    assert!(c.is_client_error(), "{c}");
+    let (_, v) = call(app, get("/api/v1/settings")).await;
+    assert_eq!(v["cost_per_kwh"].as_f64(), Some(0.42), "rejected requests change nothing");
+}
+
+#[tokio::test]
+async fn settings_are_read_only_when_the_api_is() {
+    let (_d, mut st) = setup();
+    st.writable = false;
+    let app = router(st);
+    let (c, _) = call(app.clone(), put("/api/v1/settings", r#"{"cost_per_kwh": 0.1}"#)).await;
+    assert_eq!(c, StatusCode::FORBIDDEN);
+    let (c, v) = call(app, get("/api/v1/settings")).await;
+    assert_eq!((c, v["cost_per_kwh"].as_f64()), (StatusCode::OK, Some(0.6)));
+}
+
+#[tokio::test]
+async fn energy_endpoint_reports_windows_forecast_and_cost() {
+    let (_d, st) = setup();
+    let app = router(st);
+    let (c, v) = call(app.clone(), get("/api/v1/energy")).await;
+    assert_eq!(c, StatusCode::OK);
+    assert_eq!(v["cost_per_kwh"].as_f64(), Some(0.6));
+    let labels: Vec<_> = v["windows"].as_array().unwrap().iter().map(|w| w["label"].as_str().unwrap()).collect();
+    assert_eq!(labels, ["24h", "7d", "30d"]);
+    // 50 s of 150 W
+    let w = &v["windows"][0];
+    let kwh = w["kwh"].as_f64().unwrap();
+    assert!((kwh - 150.0 * 50.0 / 3600.0 / 1000.0).abs() < 1e-9, "{kwh}");
+    assert!((w["cost"].as_f64().unwrap() - kwh * 0.6).abs() < 1e-12);
+    assert_eq!(w["partial"], true);
+    assert!(w["coverage_pct"].as_f64().unwrap() < 1.0);
+    assert!(v["forecast"]["method"].is_string() && v["forecast"]["kind"].is_string());
+    assert!(v["basis"].as_str().unwrap().contains("not wall power"));
+
+    // dollars follow the saved cost
+    call(app.clone(), put("/api/v1/settings", r#"{"cost_per_kwh": 1.5}"#)).await;
+    let (_, v2) = call(app, get("/api/v1/energy")).await;
+    assert_eq!(v2["cost_per_kwh"].as_f64(), Some(1.5));
+    assert!((v2["windows"][0]["cost"].as_f64().unwrap() - kwh * 1.5).abs() < 1e-12);
+}

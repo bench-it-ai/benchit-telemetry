@@ -3,6 +3,7 @@
 //! The schema (version 1) is documented in the README. Tables: `samples` (one row per
 //! sample), `gpu_samples` (one row per GPU per sample), `marks` (named benchmark windows),
 //! `meta`, and the convenience view `samples_wide`.
+use crate::energy;
 use crate::model::Snapshot;
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -411,7 +412,7 @@ pub fn validate_fields(requested: &str, allowed: &[&str]) -> Result<Vec<String>>
 
 /// Trapezoid integral (Wh) of a `(ts, watts)` series, skipping spans longer than `max_gap` seconds.
 /// Returns `(energy, seconds covered)`; `None` when no span qualifies.
-fn integrate(series: &[(i64, f64)], max_gap: i64) -> (Option<f64>, i64) {
+pub(crate) fn integrate(series: &[(i64, f64)], max_gap: i64) -> (Option<f64>, i64) {
     let (mut ws, mut cov) = (0.0, 0i64);
     for w in series.windows(2) {
         let dt = w[1].0 - w[0].0;
@@ -522,6 +523,38 @@ impl Store {
 
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
         Ok(self.conn.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0)).optional()?)
+    }
+
+    /// Cost per kWh from the settings, or [`crate::energy::DEFAULT_COST_PER_KWH`] when unset.
+    pub fn cost_per_kwh(&self) -> Result<f64> {
+        Ok(energy::parse_cost(self.meta(energy::COST_META_KEY)?.as_deref()))
+    }
+
+    /// Save the cost per kWh (see [`energy::validate_cost`]); returns the stored value.
+    pub fn set_cost_per_kwh(&self, v: f64) -> Result<f64> {
+        let v = energy::validate_cost(v).map_err(bad)?;
+        self.set_meta(energy::COST_META_KEY, &v.to_string())?;
+        Ok(v)
+    }
+
+    /// The `est_total_w` samples with `from <= ts <= to`, for energy integrals.
+    pub fn power_series(&self, from: i64, to: i64) -> Result<energy::PowerSeries> {
+        let mut st = self.conn.prepare(
+            "SELECT ts, est_total_w FROM samples WHERE ts BETWEEN ?1 AND ?2 AND est_total_w IS NOT NULL ORDER BY ts",
+        )?;
+        let pts = st.query_map(params![from, to], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)))?;
+        let pts = pts.collect::<rusqlite::Result<Vec<_>>>()?;
+        let interval: f64 =
+            self.meta("sample_interval_s")?.and_then(|v| v.parse().ok()).filter(|v: &f64| *v > 0.0).unwrap_or(10.0);
+        Ok(energy::PowerSeries::new(pts, (3.0 * interval) as i64))
+    }
+
+    /// Energy and cost for the last 24 hours, 7 days and 30 days, and the 24 hour forecast.
+    pub fn energy_report(&self, now: i64) -> Result<energy::EnergyReport> {
+        let longest = energy::WINDOWS.iter().map(|w| w.1).max().unwrap_or(0);
+        let series = self.power_series(now - longest, now)?;
+        let retain = self.meta("retain_days")?.and_then(|v| v.parse::<u32>().ok());
+        Ok(energy::report(&series, now, self.cost_per_kwh()?, retain))
     }
 
     /// Insert one snapshot (replacing any row with the same host and second).
@@ -1388,6 +1421,49 @@ mod tests {
         assert_eq!(sm.energy_sources, vec!["gpu", "cpu_pkg"]);
         // a window with a single sample has no energy figure
         assert_eq!(s.summary(1_000_000, 1_000_005).unwrap().energy_est_wh, None);
+    }
+
+    #[test]
+    fn cost_per_kwh_defaults_persists_and_validates() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("m.db");
+        let s = Store::open(&p).unwrap();
+        assert_eq!(s.cost_per_kwh().unwrap(), 0.60);
+        assert_eq!(s.set_cost_per_kwh(0.1234567).unwrap(), 0.1235);
+        for bad in [-1.0, f64::NAN, 1000.0] {
+            let e = s.set_cost_per_kwh(bad).unwrap_err();
+            assert!(e.downcast_ref::<BadRequest>().is_some(), "{bad}");
+        }
+        assert_eq!(s.cost_per_kwh().unwrap(), 0.1235, "a rejected value changes nothing");
+        drop(s);
+        // survives a reopen, and a read-only open sees it
+        assert_eq!(Store::open_readonly(&p).unwrap().cost_per_kwh().unwrap(), 0.1235);
+        // an unusable stored value reads as the default
+        Store::open(&p).unwrap().set_meta(energy::COST_META_KEY, "junk").unwrap();
+        assert_eq!(Store::open(&p).unwrap().cost_per_kwh().unwrap(), 0.60);
+    }
+
+    #[test]
+    fn energy_report_uses_stored_power_and_the_saved_cost() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = Store::open(d.path().join("m.db")).unwrap();
+        s.set_meta("sample_interval_s", "10").unwrap();
+        s.set_meta("retain_days", "30").unwrap();
+        let now = 5_000_000;
+        // est_total_w is 2 x 50 = 100 W for the last two hours
+        for t in (now - 7200..=now).step_by(10) {
+            s.insert(&snap(t, 50.0)).unwrap();
+        }
+        let r = s.energy_report(now).unwrap();
+        assert_eq!(r.cost_per_kwh, 0.60);
+        let w = &r.windows[0];
+        assert!((w.kwh.unwrap() - 0.2).abs() < 1e-9 && (w.cost.unwrap() - 0.12).abs() < 1e-9, "{w:?}");
+        assert_eq!(w.coverage_pct, 8.3);
+        assert_eq!(r.windows[1].kwh, w.kwh);
+        s.set_cost_per_kwh(0.25).unwrap();
+        let r = s.energy_report(now).unwrap();
+        assert!((r.windows[2].cost.unwrap() - 0.05).abs() < 1e-9);
+        assert_eq!(r.forecast.kind, "recent_average");
     }
 
     #[test]

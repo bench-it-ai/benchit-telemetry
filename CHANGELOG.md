@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Energy, cost and forecast. `GET /api/v1/energy` gives kWh and cost for the last 24h, 7d and 30d,
+  integrated from the stored `est_total_w` samples with gaps skipped, each with a coverage
+  percentage and a note when the data covers less than the window (30d is limited by retention).
+  It also gives a 24 hour forecast: an hourly profile of the last 7 days blended 70/30 with the
+  last 6 hours, with fallbacks for thin history. `GET`/`PUT /api/v1/settings` read and save the
+  cost per kWh (default 0.60, stored in `meta`). The panel has an energy section (windows,
+  forecast chart, method line) and a cost box in its menu.
 - Fix: schema migration is now idempotent. A database already marked v3 by an earlier partial
   build (only `samples.nvme_temp_c`, no `cpu_pkg_src` or `npu_*` columns, no `nvme_samples` or
   `npu_samples`) broke inserts and made `/nvme` and `/npus` return 500. Every writer open now
