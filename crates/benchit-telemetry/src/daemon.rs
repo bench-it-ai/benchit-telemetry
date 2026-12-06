@@ -72,10 +72,21 @@ pub fn lock_dir(dir: &Path) -> Result<std::fs::File> {
 #[derive(Default)]
 struct GpuAcc {
     by_idx: BTreeMap<u32, [(f64, u32); 2]>,
+    /// Package power for point-in-time sources (`zenpower`, `amdgpu-socket`); counter-based
+    /// sources are already interval averages.
+    pkg: (f64, u32),
+}
+
+fn pkg_is_point_sample(s: &Snapshot) -> bool {
+    matches!(s.cpu.pkg_src.as_deref(), Some("zenpower" | "amdgpu-socket"))
 }
 
 impl GpuAcc {
     fn add(&mut self, s: &Snapshot) {
+        if let (true, Some(w)) = (pkg_is_point_sample(s), s.cpu.pkg_w) {
+            self.pkg.0 += w;
+            self.pkg.1 += 1;
+        }
         for g in &s.gpus {
             let e = self.by_idx.entry(g.idx).or_default();
             if let Some(p) = g.power_w {
@@ -102,6 +113,10 @@ impl GpuAcc {
                 }
             }
         }
+        if pkg_is_point_sample(s) && s.cpu.pkg_w.is_some() && self.pkg.1 > 0 {
+            s.cpu.pkg_w = Some(((self.pkg.0 / f64::from(self.pkg.1)) * 10.0).round() / 10.0);
+        }
+        self.pkg = (0.0, 0);
         recompute_totals(s);
         self.by_idx.clear();
     }
@@ -123,13 +138,21 @@ fn collect_loop(
     // only when it costs us pkg_w: e.g. an unreadable `intel-rapl-mmio:0` next to a readable
     // `intel-rapl:0` package zone is harmless
     let locked = collect::unreadable_rapl_zones(&cfg.collector.root);
-    if !locked.is_empty() && !collector.has_pkg_power() {
+    if !locked.is_empty() {
         let list: Vec<String> = locked.iter().map(|p| p.display().to_string()).collect();
-        eprintln!(
-            "benchit-telemetry: CPU package power (pkg_w) unavailable: {} not readable by this user \
-             (root-only since Linux 5.10); see README \"CPU package power\" for the udev rule",
-            list.join(", ")
-        );
+        match collector.pkg_source() {
+            Some("powercap-rapl") => {} // an unreadable `intel-rapl-mmio:0` next to a readable package zone is harmless
+            Some(src) => eprintln!(
+                "benchit-telemetry: {} not readable by this user (root-only since Linux 5.10); \
+                 CPU package power (pkg_w) comes from `{src}` instead (see README \"CPU package power\")",
+                list.join(", ")
+            ),
+            None => eprintln!(
+                "benchit-telemetry: CPU package power (pkg_w) unavailable: {} not readable by this user \
+                 (root-only since Linux 5.10) and no fallback source found; see README \"CPU package power\" for the udev rule",
+                list.join(", ")
+            ),
+        }
     }
     // Scheduling uses the monotonic clock: a wall-clock step (NTP at boot, manual change) must
     // never stop or burst storage. The wall clock is only used for the `ts` written to rows.
@@ -327,6 +350,30 @@ mod tests {
         assert_eq!(next.gpus[0].power_w, Some(5.0));
     }
 
+    #[test]
+    fn point_sample_package_power_is_averaged_but_counter_power_is_not() {
+        let mk = |src: &str, w: f64| {
+            let mut s = Snapshot::default();
+            s.cpu.pkg_src = Some(src.into());
+            s.cpu.pkg_w = Some(w);
+            s
+        };
+        let mut acc = GpuAcc::default();
+        for w in [10.0, 20.0, 60.0] {
+            acc.add(&mk("amdgpu-socket", w));
+        }
+        let mut stored = mk("amdgpu-socket", 60.0);
+        acc.apply_and_reset(&mut stored);
+        assert_eq!(stored.cpu.pkg_w, Some(30.0));
+        assert_eq!(stored.est_total_w, Some(30.0));
+        for w in [10.0, 20.0] {
+            acc.add(&mk("powercap-rapl", w));
+        }
+        let mut rapl = mk("powercap-rapl", 77.0); // already an interval mean from the energy counter
+        acc.apply_and_reset(&mut rapl);
+        assert_eq!(rapl.cpu.pkg_w, Some(77.0));
+    }
+
     fn cfg(dir: &Path) -> DaemonConfig {
         DaemonConfig {
             dir: dir.to_path_buf(),
@@ -339,7 +386,7 @@ mod tests {
             listen: None,
             api_writable: true,
             allow_hosts: vec![],
-            collector: CollectorConfig { nvidia: false, top_process: false, ..Default::default() },
+            collector: CollectorConfig { nvidia: false, amd: false, top_process: false, ..Default::default() },
         }
     }
 

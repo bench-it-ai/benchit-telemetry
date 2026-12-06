@@ -152,7 +152,7 @@ struct DaemonArgs {
     /// Do not store samples (panel/API only).
     #[arg(long)]
     no_store: bool,
-    /// Do not query NVIDIA GPUs (NVML / nvidia-smi).
+    /// Do not query GPUs (NVIDIA through NVML / nvidia-smi, AMD through amdgpu sysfs).
     #[arg(long)]
     no_gpu: bool,
     /// Do not scan /proc for the largest process (it is also served over the API).
@@ -531,6 +531,7 @@ fn main() -> Result<()> {
                 allow_hosts: a.allow_host,
                 collector: CollectorConfig {
                     nvidia: !a.no_gpu,
+                    amd: !a.no_gpu,
                     top_process: !a.no_top_process,
                     cpu_temp_warn_c: a.cpu_temp_warn,
                     ..Default::default()

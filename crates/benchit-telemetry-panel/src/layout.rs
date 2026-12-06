@@ -206,10 +206,13 @@ pub fn render<C: Canvas>(c: &mut C, m: &Model, h: &Hist, compact: bool) -> f32 {
     let yy = r.readout(0, y, "temp", &f0(s.cpu.temp_c, 0), "°C", lvl(s.cpu.temp_c, 85.0, 95.0, false), 22.0);
     match s.cpu.pkg_w {
         Some(w) => {
-            r.readout(1, y, "pkg power", &f0(Some(w), 0), "W", FG, 22.0);
+            // an APU's only unprivileged power figure covers CPU + iGPU + SoC: say so
+            let label =
+                if s.cpu.pkg_src.as_deref() == Some("amdgpu-socket") { "apu socket power" } else { "pkg power" };
+            r.readout(1, y, label, &f0(Some(w), 0), "W", FG, 22.0);
         }
         None => {
-            r.readout(1, y, "pkg power", "n/a", "root", DIM, 22.0);
+            r.readout(1, y, "pkg power", "n/a", "", DIM, 22.0);
         }
     }
     r.readout(2, y, "load", &f0(s.cpu.util_pct, 0), "%", FG, 22.0);
@@ -254,7 +257,8 @@ pub fn render<C: Canvas>(c: &mut C, m: &Model, h: &Hist, compact: bool) -> f32 {
         let size = if compact { 16.0 } else { 18.0 };
         let yy = r.readout(0, y, "temp", &f0(g.temp_c, 0), "°C", lvl(g.temp_c, 83.0, 88.0, false), size);
         let unit = if lim > 0.0 { format!("/{lim:.0} W") } else { "W".into() };
-        r.readout(1, y, "power", &f0(Some(pw), 0), &unit, pcol, size);
+        let plabel = if g.integrated == Some(true) { "socket power" } else { "power" };
+        r.readout(1, y, plabel, &f0(g.power_w, 0), &unit, pcol, size);
         r.readout(2, y, "util", &f0(g.util_pct, 0), "%", FG, size);
         y = yy;
         let frac = if vt > 0.0 { (vu / vt).min(1.0) } else { 0.0 };
@@ -283,6 +287,86 @@ pub fn render<C: Canvas>(c: &mut C, m: &Model, h: &Hist, compact: bool) -> f32 {
             let data = h.gpu_power.get(&g.idx).map(vals).unwrap_or_default();
             r.c.spark(PAD, y, IW, 14.0, &data, Some(0.0), (lim > 0.0).then_some(lim as f32), OK);
             y += 22.0;
+        }
+        r.c.hline(y);
+        y += 10.0;
+    }
+
+    // NVMe temperatures (hidden when the host exposes none)
+    if !s.nvme.is_empty() {
+        let hot = s.nvme_temp_c;
+        let right = format!("{} drive{}", s.nvme.len(), if s.nvme.len() == 1 { "" } else { "s" });
+        y = r.section(y, "nvme  ·  temp", Some((&right, DIM, Face::Sans)));
+        let mut yy = y;
+        for (i, d) in s.nvme.iter().take(3).enumerate() {
+            let t = d.composite_c.or_else(|| d.sensors.first().map(|x| x.temp_c));
+            yy = r.readout(i, y, &d.name, &f0(t, 0), "°C", lvl(t, 70.0, 80.0, false), 16.0).max(yy);
+        }
+        y = yy;
+        if !compact {
+            let mut bits = Vec::new();
+            for d in &s.nvme {
+                for x in &d.sensors {
+                    bits.push(format!("{} {} {:.0}°", d.name, x.label.replace("Sensor ", "S"), x.temp_c));
+                }
+            }
+            if s.nvme.len() > 3 {
+                bits.push(format!("HOTTEST {}°", f0(hot, 0)));
+            }
+            if !bits.is_empty() {
+                r.c.text(PAD, y, &bits.join("   "), &Style::new(6.5, DIM).face(Face::Mono).raw().max(IW));
+                y += 14.0;
+            }
+        }
+        r.c.hline(y);
+        y += 10.0;
+    }
+
+    // NPUs (hidden when the host has none): show only what the driver exposes
+    for n in &s.npus {
+        let right = n.state.clone().unwrap_or_default();
+        y = r.section(
+            y,
+            &format!("npu {}  ·  {}", n.idx, benchit_telemetry_core::panel::short_name(&n.name)),
+            Some((&right, DIM, Face::Sans)),
+        );
+        let mut cols: Vec<(&str, String, &str)> = Vec::new();
+        if let Some(b) = n.busy_pct {
+            cols.push(("busy", f0(Some(b), 0), "%"));
+        }
+        if let Some(m) = n.mhz {
+            cols.push(("clock", f0(Some(m), 0), "MHz"));
+        }
+        if let Some(w) = n.power_w {
+            cols.push(("power", f0(Some(w), 1), "W"));
+        }
+        if cols.is_empty() {
+            let mut bits = vec![n.driver.clone()];
+            if let Some(fw) = &n.fw_version {
+                bits.push(format!("fw {fw}"));
+            }
+            bits.push("no utilisation counters".to_string());
+            r.c.text(PAD, y, &bits.join("   "), &Style::new(6.5, DIM).face(Face::Mono).raw().max(IW));
+            y += 14.0;
+        } else {
+            let mut yy = y;
+            for (i, (label, v, u)) in cols.iter().take(3).enumerate() {
+                yy = r.readout(i, y, label, v, u, FG, 16.0).max(yy);
+            }
+            y = yy;
+            if !compact {
+                let mut bits = Vec::new();
+                if let Some(mx) = n.max_mhz {
+                    bits.push(format!("MAX {mx:.0} MHz"));
+                }
+                if let Some(m) = n.mem_used_mb {
+                    bits.push(format!("MEM {m:.0} MB"));
+                }
+                if !bits.is_empty() {
+                    r.c.text(PAD, y, &bits.join("   "), &Style::new(6.5, DIM).face(Face::Mono).raw().max(IW));
+                    y += 14.0;
+                }
+            }
         }
         r.c.hline(y);
         y += 10.0;
@@ -380,16 +464,22 @@ pub fn render<C: Canvas>(c: &mut C, m: &Model, h: &Hist, compact: bool) -> f32 {
         }
     }
 
-    // Power total
-    let tot = s.gpu_total_w.unwrap_or(0.0) + s.cpu.pkg_w.unwrap_or(0.0);
-    let label = if s.cpu.pkg_w.is_some() { "cpu + gpus" } else { "gpus only" };
-    let plat = s.cpu.platform_w.map(|w| format!("platform {w:.0} W"));
-    y = r.section(y, "power  ·  est. total", plat.as_deref().map(|p| (p, DIM, Face::Mono)));
-    let yy = r.readout(0, y, label, &f0(Some(tot), 0), "W", FG, 22.0);
-    if !compact {
-        r.c.spark(COLS[1], y + 14.0, W - PAD - COLS[1], 26.0, &vals(&h.total_w), Some(0.0), None, OK);
+    // Power total: computed from whatever is available, hidden only when nothing is
+    if let Some(tot) = s.est_total_w {
+        let label = match (s.cpu.pkg_w.is_some(), s.cpu.pkg_src.as_deref(), s.gpu_total_w.is_some()) {
+            (false, _, _) => "gpus only",
+            (true, Some("amdgpu-socket"), _) => "apu socket",
+            (true, _, false) => "cpu only",
+            _ => "cpu + gpus",
+        };
+        let plat = s.cpu.platform_w.map(|w| format!("platform {w:.0} W"));
+        y = r.section(y, "power  ·  est. total", plat.as_deref().map(|p| (p, DIM, Face::Mono)));
+        let yy = r.readout(0, y, label, &f0(Some(tot), 0), "W", FG, 22.0);
+        if !compact {
+            r.c.spark(COLS[1], y + 14.0, W - PAD - COLS[1], 26.0, &vals(&h.total_w), Some(0.0), None, OK);
+        }
+        y = yy;
     }
-    y = yy;
 
     // footer
     let flags = s.flags.join(" ");
@@ -488,5 +578,105 @@ mod tests {
         assert_eq!(group(0), "0");
         assert_eq!(group(1234567), "1,234,567");
         assert_eq!(group(999), "999");
+    }
+
+    /// Canvas that records every text drawn.
+    #[derive(Default)]
+    struct Rec(Vec<String>);
+    impl Canvas for Rec {
+        fn text(&mut self, _: f32, _: f32, s: &str, st: &Style) -> f32 {
+            self.0.push(s.to_string());
+            Measure.measure(s, st).0
+        }
+        fn measure(&self, s: &str, st: &Style) -> (f32, f32) {
+            Measure.measure(s, st)
+        }
+        fn rect(&mut self, _: f32, _: f32, _: f32, _: f32, _: Rgb) {}
+        fn hline(&mut self, _: f32) {}
+        fn dot(&mut self, _: f32, _: f32, _: f32, _: Rgb) {}
+        #[allow(clippy::too_many_arguments)]
+        fn spark(&mut self, _: f32, _: f32, _: f32, _: f32, _: &[Option<f32>], _: Option<f32>, _: Option<f32>, _: Rgb) {
+        }
+    }
+
+    fn texts(s: &Snapshot) -> Vec<String> {
+        let mut c = Rec::default();
+        render(&mut c, &model(s), &Hist::default(), false);
+        c.0
+    }
+
+    #[test]
+    fn sections_are_hidden_on_hosts_without_the_sources() {
+        let t = texts(&snap(0));
+        let all = t.join("|").to_lowercase();
+        assert!(!all.contains("nvme") && !all.contains("npu"), "{all}");
+        // no power reading at all: no "est. total" block and no fake 0 W
+        assert!(!all.contains("est. total"), "{all}");
+        // and the layout is exactly as tall as before the new sections existed
+        let h0 = render(&mut Measure, &model(&snap(0)), &Hist::default(), false);
+        let mut with = snap(0);
+        with.nvme =
+            vec![Nvme { name: "nvme0".into(), composite_c: Some(40.0), source: "hwmon".into(), ..Default::default() }];
+        with.npus = vec![Npu {
+            idx: 0,
+            driver: "intel_vpu".into(),
+            name: "NPU".into(),
+            mhz: Some(800.0),
+            ..Default::default()
+        }];
+        assert!(render(&mut Measure, &model(&with), &Hist::default(), false) > h0);
+    }
+
+    #[test]
+    fn nvme_and_npu_sections_show_only_real_fields() {
+        let mut s = snap(0);
+        s.nvme = vec![Nvme {
+            name: "nvme0".into(),
+            composite_c: Some(41.0),
+            sensors: vec![NvmeSensor { label: "Sensor 1".into(), temp_c: 43.0 }],
+            source: "hwmon".into(),
+            ..Default::default()
+        }];
+        s.npus = vec![
+            Npu {
+                idx: 0,
+                driver: "intel_vpu".into(),
+                name: "Intel NPU".into(),
+                busy_pct: Some(12.0),
+                mhz: Some(800.0),
+                state: Some("active".into()),
+                ..Default::default()
+            },
+            Npu {
+                idx: 1,
+                driver: "amdxdna".into(),
+                name: "RyzenAI-npu4".into(),
+                fw_version: Some("1.1.2.65".into()),
+                ..Default::default()
+            },
+        ];
+        let t = texts(&s).join("|");
+        assert!(t.contains("nvme  ·  temp") && t.contains("nvme0") && t.contains("41"), "{t}");
+        assert!(t.contains("npu 0") && t.contains("busy") && t.contains("clock"), "{t}");
+        // amdxdna exposes no counters: no busy/clock/power readouts are invented for it
+        assert!(t.contains("npu 1") && t.contains("no utilisation counters") && t.contains("fw 1.1.2.65"), "{t}");
+        assert!(!t.contains("power") || t.contains("pkg power"), "no NPU power readout: {t}");
+    }
+
+    #[test]
+    fn total_power_uses_whatever_is_available() {
+        let mut s = snap(0);
+        s.cpu.pkg_w = Some(20.0);
+        s.cpu.pkg_src = Some("amdgpu-socket".into());
+        s.est_total_w = Some(20.0);
+        let t = texts(&s).join("|");
+        assert!(t.contains("est. total") && t.contains("apu socket") && t.contains("20"), "{t}");
+        assert!(t.contains("apu socket power"), "the CPU readout names its source: {t}");
+        s.cpu.pkg_src = Some("powercap-rapl".into());
+        assert!(texts(&s).join("|").contains("cpu only"));
+        s.cpu.pkg_w = None;
+        s.est_total_w = Some(50.0);
+        s.gpu_total_w = Some(50.0);
+        assert!(texts(&s).join("|").contains("gpus only"));
     }
 }

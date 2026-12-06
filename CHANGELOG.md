@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- NVMe temperatures per drive (hwmon `nvme` composite + sensors; SMART-log ioctl fallback that
+  needs root and is skipped silently otherwise): `nvme_temp_c` in `samples`, per-drive rows in the
+  new `nvme_samples` table, `GET /api/v1/nvme`, an `nvme` panel section and tooltip lines.
+- NPU statistics: Intel `intel_vpu` (busy % from `npu_busy_time_us`, clock, max clock, memory) and
+  AMD `amdxdna` (name, firmware, power state, NPU clock only when debugfs is readable). New
+  `npu_samples` table, `GET /api/v1/npus` and an `npu` panel section showing only real fields.
+- AMD GPUs through `amdgpu` sysfs/hwmon (temp, busy %, VRAM, clocks, power, cap, fan), including
+  APU iGPUs such as the Radeon 890M; `gpu_samples.vendor` / `integrated`.
+- CPU package power without root: after readable RAPL, fall back to `amd_energy`/`zenergy`,
+  `zenpower`, then the APU socket power from the integrated GPU's hwmon (`cpu.pkg_src` /
+  `cpu_pkg_src` names the source). `est_total_w` and the panel's total are computed from whatever
+  is available (no double counting of an APU's iGPU) and hidden only when nothing is.
+- Database schema v3 (additive migration: new nullable columns and tables; old rows stay
+  readable). `--no-gpu` now also skips the AMD sysfs reader.
+
 - Panel taskbar indicator (StatusNotifierItem via `ksni`): label shows live CPU and GPU
   temperatures (`CPU 62° GPU 55°/48°`), left-click shows/hides the panel, and its menu mirrors
   the panel menu. GNOME needs the AppIndicator extension (see README). `--no-tray` disables it.

@@ -12,11 +12,14 @@ benchmark windows, and **panel feeds** for desktop widgets (conky, the native de
 | Area | Source | Metrics |
 |---|---|---|
 | CPU | `/proc/stat`, cpufreq, `/proc/loadavg`, hwmon (`k10temp`, `coretemp`, vendor WMI) | utilisation, avg clock, load, Tctl/package temp, CCD or hottest-core temps |
-| CPU power | RAPL powercap (`package-0`, `psys`) | package and platform watts (needs a readable `energy_uj`, see [CPU package power](#cpu-package-power)) |
+| CPU power | RAPL powercap (`package-0`, `psys`); non-root fallbacks `amd_energy`, `zenpower`, APU socket power from `amdgpu` | package and platform watts, with the source in `cpu.pkg_src` (see [CPU package power](#cpu-package-power)) |
 | Memory | `/proc/meminfo`, `/proc/vmstat` | used %, available, swap used, major faults/s, swap in/out per s |
 | Disk | `/proc/diskstats`, `statvfs` | read/write MB/s and busy % of physical disks; `/` and `$HOME` usage |
 | Network | `/proc/net/dev` | RX/TX MB/s of physical NICs |
 | NVIDIA GPUs | NVML (default feature `nvml`), falling back to `nvidia-smi --query-gpu` | temp, board power and limit, util, VRAM, SM/memory clocks, fan, P-state, clock-event (throttle) reasons |
+| AMD GPUs | `amdgpu` sysfs/hwmon (no libraries, no root): discrete cards and APU iGPUs such as the Radeon 890M | temp (edge), power, power cap, util (`gpu_busy_percent`), VRAM used/total, sclk/mclk, fan % |
+| NVMe | hwmon `nvme` (Composite + `Sensor N`); SMART log ioctl as a root-only fallback | per-drive composite and sensor temperatures, `nvme_temp_c` (hottest composite) |
+| NPUs | `/sys/class/accel`: Intel `intel_vpu`, AMD `amdxdna` | see [NVMe, NPU and AMD GPU sources](#nvme-npu-and-amd-gpu-sources) for what each driver really exposes |
 | Other | hwmon, power_supply, `/proc` | fan RPMs, battery %, battery W, AC state, largest process, uptime, warning flags |
 
 ## Install
@@ -70,6 +73,43 @@ sudo systemd-tmpfiles --create /etc/tmpfiles.d/benchit-rapl.conf
 ```
 
 The logger re-checks RAPL every 10 minutes, so no restart is needed after either change.
+
+**Without the udev rule** the logger falls back, in this order, to sources that need no
+privileges. The first one that works is used and named in `cpu.pkg_src` (`cpu_pkg_src` in the
+database, `cpu_w_src` in the panel feed):
+
+1. `powercap-rapl`: RAPL `package` zone, when `energy_uj` is readable (always preferred).
+2. `amd_energy` (or `zenergy`): hwmon `Esocket*` energy counter.
+3. `zenpower`: hwmon `SVI2_P_*` power rails, core + SoC added.
+4. `amdgpu-socket`: on an AMD **APU**, the integrated GPU's `power1_average` (or `power1_input`)
+   is the power of the whole socket (CPU cores + iGPU + SoC). It is used only when the CPU is
+   AMD, exactly one `amdgpu` device exists and it looks integrated (its VRAM vendor is
+   `unknown`; discrete cards report their memory maker), and there is no NVIDIA GPU. The panel
+   labels it "apu socket power". Because it already contains the iGPU, `est_total_w` does not add
+   the iGPU's power a second time.
+
+`est_total_w` ("power · est. total" in the panel) is built from whatever exists (CPU package
+and/or GPU power) and is empty, and the panel block hidden, only when neither is available.
+
+### NVMe, NPU and AMD GPU sources
+
+Every source is optional: a host without it simply has no such rows, no log lines, and the panel
+hides the section.
+
+- **NVMe temperatures**: `sys/class/hwmon/hwmon*` with `name == nvme`; `Composite` becomes
+  `composite_c` and the other `temp*_input` files become `sensors`. Kernels built without
+  `CONFIG_NVME_HWMON` expose nothing there; for those controllers the SMART / Health log is read
+  with an admin ioctl on `/dev/nvmeN`, which normally needs root, so unprivileged runs skip it
+  silently (and never retry).
+- **Intel NPU (`intel_vpu`)**: `npu_busy_time_us` (cumulative; busy % is the delta over the
+  sampling interval), `npu_current_frequency_mhz`, `npu_max_frequency_mhz`,
+  `npu_memory_utilization` (bytes) and the runtime power state. The driver has no power sensor.
+- **AMD NPU (`amdxdna`)**: sysfs offers only `vbnv` (name), `fw_version` and the runtime power
+  state. There is no utilisation, clock or power attribute; if debugfs is readable (normally root
+  only) the current NPU clock is taken from the active pair of `dpm_level`. Everything else stays
+  empty rather than being invented.
+- **AMD GPUs**: `sys/class/drm/card*/device` plus its `amdgpu` hwmon (see `amdgpu.rs` for the
+  exact files). Indices follow the NVIDIA GPUs.
 
 ## Files
 
@@ -164,6 +204,8 @@ Stable paths live under `/api/v1`; `/metrics/*` and `/marks*` remain as deprecat
 | GET | `/panel` | latest flat panel JSON |
 | GET | `/history?from=-1h&to=now&fields=a,b&step=60&limit=10000` | stored samples; `limit` is capped at 50 000 and a window with more rows is bucketed automatically (`auto_step`, `truncated` in the reply) |
 | GET | `/gpus?from=-1h&idx=0&step=60` | stored per-GPU samples |
+| GET | `/nvme?from=-1h&step=60` | stored per-drive NVMe temperatures (`composite_c`, `sensors_json`) |
+| GET | `/npus?from=-1h&step=60` | stored NPU samples (`busy_pct`, `mhz`, `max_mhz`, `power_w`, `mem_used_mb`) |
 | GET | `/summary?from=-15m` or `?mark=NAME` | min/avg/p95/max per metric, `energy_est_wh` (+ `energy_sources`, `coverage_s`), per-GPU stats |
 | GET | `/fields` | queryable field names |
 | GET | `/marks?limit=50` | `{count, marks}` (the legacy `/marks` returns a bare array) |
@@ -184,7 +226,7 @@ trapezoid rule, and skips any gap longer than three sample intervals (daemon sto
 suspended) instead of interpolating across it; `coverage_s` is the time actually integrated.
 `platform_energy_est_wh` does the same for whole-platform `platform_w` where RAPL `psys` exists.
 
-## Database schema (v2)
+## Database schema (v3)
 
 `samples` — one row per stored sample, primary key `(host, ts)`:
 
@@ -203,16 +245,25 @@ suspended) instead of interpolating across it; `coverage_s` is the time actually
 | `net_rx_mbs`, `net_tx_mbs` | MB/s | physical NICs |
 | `bat_pct`, `bat_w`, `ac_online` | %, W, 0/1 | laptops |
 | `fans_json`, `top_proc`, `flags`, `uptime_s` | | `[{"name","rpm"}]`, `"<MiB>:<comm>"`, space-separated flags |
+| `cpu_pkg_src` | | where `cpu_pkg_w` came from: `powercap-rapl`, `amd_energy`, `zenpower`, `amdgpu-socket` (v3) |
+| `nvme_temp_c` | °C | hottest NVMe composite temperature (v3, NULL without NVMe hwmon) |
+| `npu_busy_pct`, `npu_mhz` | %, MHz | busiest / fastest NPU (v3, NULL without a supporting NPU) |
 
 `gpu_samples` — primary key `(host, ts, idx)`: `name, temp_c, power_w, power_limit_w,
-util_pct, vram_used_mb, vram_total_mb, sm_mhz, mem_mhz, fan_pct, pstate, clk_event_reasons`.
+util_pct, vram_used_mb, vram_total_mb, sm_mhz, mem_mhz, fan_pct, pstate, clk_event_reasons`, and
+(v3) `vendor` (`nvidia`/`amd`) and `integrated` (1 for an iGPU/APU).
+
+`nvme_samples` (v3) — primary key `(host, ts, idx)`: `name, model, composite_c, sensors_json,
+source`. `npu_samples` (v3) — primary key `(host, ts, idx)`: `driver, name, state, busy_pct, mhz,
+max_mhz, power_w, mem_used_mb, fw_version`. Both stay empty on hosts without the hardware.
 
 `marks` — `id, host, name, t_start, t_end, cmd, exit_code, note`.
 `samples_wide` — view: `local_time`, all `samples` columns, and `gpu0_*` … `gpu3_*` columns.
 `meta` — `schema_version`, `retain_days`, `sample_interval_s`.
 
 The schema version is `PRAGMA user_version` (v1 = first release, v2 adds the `marks(name, id)`
-index and the four-GPU view). Opening a database with an older version migrates it in one
+index and the four-GPU view, v3 adds the NVMe/NPU tables and the nullable columns above; old rows
+read as NULL there). Opening a database with an older version migrates it in one
 transaction (the first writer does it; read-only commands tell you to start the daemon); a
 database written by a **newer** version is refused and left untouched. Marks are kept when
 samples are pruned. Rows hold interval averages, with one-second timestamps.

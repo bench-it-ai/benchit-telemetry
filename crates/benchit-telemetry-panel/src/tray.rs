@@ -66,6 +66,23 @@ pub fn tip(snap: Option<&Snapshot>, age_s: f64, unit: TempUnit) -> String {
     for (i, g) in s.gpus.iter().enumerate() {
         lines.push(format!("GPU{i} {} {}{}{}", g.name, unit.format(g.temp_c, 0), unit.label(), w(g.power_w)));
     }
+    for d in &s.nvme {
+        let t = d.composite_c.or_else(|| d.sensors.first().map(|x| x.temp_c));
+        lines.push(format!("NVMe {} {}{}", d.name, unit.format(t, 0), unit.label()));
+    }
+    for n in &s.npus {
+        let mut bits = Vec::new();
+        if let Some(b) = n.busy_pct {
+            bits.push(format!("{b:.0}% busy"));
+        }
+        if let Some(m) = n.mhz {
+            bits.push(format!("{m:.0} MHz"));
+        }
+        if let Some(st) = &n.state {
+            bits.push(st.clone());
+        }
+        lines.push(format!("NPU{} {} {}", n.idx, n.name, bits.join(", ")).trim_end().to_string());
+    }
     if age_s > STALE_S {
         lines.push(format!("last sample {age_s:.0} s ago"));
     }

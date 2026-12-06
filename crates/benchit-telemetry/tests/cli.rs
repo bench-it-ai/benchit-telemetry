@@ -187,7 +187,7 @@ fn old_database_is_migrated_by_writing_commands() {
     let o = cmd(d.path()).args(["mark", "start", "m1"]).output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let o = cmd(d.path()).arg("status").output().unwrap();
-    assert!(String::from_utf8_lossy(&o.stdout).contains("schema v2"));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("schema v3"));
 }
 
 #[test]
