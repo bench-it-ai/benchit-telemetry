@@ -7,7 +7,7 @@ can reach it can read the hostname, CPU/GPU models, filesystem mount paths (whic
 the name of the largest process, and the command lines of benchmark marks, and, unless the API
 runs with `--read-only`, create and close marks.
 
-Built-in defences (see `crates/benchit-telemetry/src/api.rs`):
+Built-in defenses (see `crates/benchit-telemetry/src/api.rs`):
 
 * it listens on loopback by default;
 * requests whose `Host` header is not `localhost`, `127.0.0.1`, `[::1]` or an `--allow-host` get

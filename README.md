@@ -1,17 +1,16 @@
 # benchit-telemetry
 
-Workstation telemetry for benchmarking on Linux GPU boxes: a logger daemon that keeps a
-rolling **30-day SQLite history**, an **HTTP JSON API**, a **CLI** for summaries, exports and
-benchmark windows, and **panel feeds** for desktop widgets (conky, the native desktop panel).
+Telemetry for benchmarking on Linux GPU workstations. A logger daemon keeps a 30-day SQLite
+history and serves an HTTP JSON API. A CLI covers summaries, exports and benchmark windows, and
+panel feeds drive desktop widgets (conky and the native panel).
 
-> Status: **0.0.1** (first public release). An independent review of the pre-release tree is
-> reflected in `CHANGELOG.md`. APIs and the CLI may still change in 0.x.
+Status: **0.0.1**. The API and CLI may still change in 0.x. See `CHANGELOG.md`.
 
 ## What it records
 
 | Area | Source | Metrics |
 |---|---|---|
-| CPU | `/proc/stat`, cpufreq, `/proc/loadavg`, hwmon (`k10temp`, `coretemp`, vendor WMI) | utilisation, avg clock, load, Tctl/package temp, CCD or hottest-core temps |
+| CPU | `/proc/stat`, cpufreq, `/proc/loadavg`, hwmon (`k10temp`, `coretemp`, vendor WMI) | utilization, avg clock, load, Tctl/package temp, CCD or hottest-core temps |
 | CPU power | RAPL powercap (`package-0`, `psys`); non-root fallbacks `amd_energy`, `zenpower`, APU socket power from `amdgpu` | package and platform watts, with the source in `cpu.pkg_src` (see [CPU package power](#cpu-package-power)) |
 | Memory | `/proc/meminfo`, `/proc/vmstat` | used %, available, swap used, major faults/s, swap in/out per s |
 | Disk | `/proc/diskstats`, `statvfs` | read/write MB/s and busy % of physical disks; `/` and `$HOME` usage |
@@ -19,7 +18,7 @@ benchmark windows, and **panel feeds** for desktop widgets (conky, the native de
 | NVIDIA GPUs | NVML (default feature `nvml`), falling back to `nvidia-smi --query-gpu` | temp, board power and limit, util, VRAM, SM/memory clocks, fan, P-state, clock-event (throttle) reasons |
 | AMD GPUs | `amdgpu` sysfs/hwmon (no libraries, no root): discrete cards and APU iGPUs such as the Radeon 890M | temp (edge), power, power cap, util (`gpu_busy_percent`), VRAM used/total, sclk/mclk, fan % |
 | NVMe | hwmon `nvme` (Composite + `Sensor N`); SMART log ioctl as a root-only fallback | per-drive composite and sensor temperatures, `nvme_temp_c` (hottest composite) |
-| NPUs | `/sys/class/accel`: Intel `intel_vpu`, AMD `amdxdna` | see [NVMe, NPU and AMD GPU sources](#nvme-npu-and-amd-gpu-sources) for what each driver really exposes |
+| NPUs | `/sys/class/accel`: Intel `intel_vpu`, AMD `amdxdna` | see [NVMe, NPU and AMD GPU sources](#nvme-npu-and-amd-gpu-sources) |
 | Other | hwmon, power_supply, `/proc` | fan RPMs, battery %, battery W, AC state, largest process, uptime, warning flags |
 
 ## Install
@@ -74,42 +73,38 @@ sudo systemd-tmpfiles --create /etc/tmpfiles.d/benchit-rapl.conf
 
 The logger re-checks RAPL every 10 minutes, so no restart is needed after either change.
 
-**Without the udev rule** the logger falls back, in this order, to sources that need no
-privileges. The first one that works is used and named in `cpu.pkg_src` (`cpu_pkg_src` in the
-database, `cpu_w_src` in the panel feed):
+Without the udev rule, `pkg_w` comes from the first of these that works. The name is in
+`cpu.pkg_src` (`cpu_pkg_src` in the database, `cpu_w_src` in the panel feed):
 
-1. `powercap-rapl`: RAPL `package` zone, when `energy_uj` is readable (always preferred).
-2. `amd_energy` (or `zenergy`): hwmon `Esocket*` energy counter.
-3. `zenpower`: hwmon `SVI2_P_*` power rails, core + SoC added.
-4. `amdgpu-socket`: on an AMD **APU**, the integrated GPU's `power1_average` (or `power1_input`)
-   is the power of the whole socket (CPU cores + iGPU + SoC). It is used only when the CPU is
-   AMD, exactly one `amdgpu` device exists and it looks integrated (its VRAM vendor is
-   `unknown`; discrete cards report their memory maker), and there is no NVIDIA GPU. The panel
-   labels it "apu socket power". Because it already contains the iGPU, `est_total_w` does not add
-   the iGPU's power a second time.
+1. `powercap-rapl`: the RAPL `package` zone, if `energy_uj` is readable. Always preferred.
+2. `amd_energy` (or `zenergy`): the hwmon `Esocket*` energy counter.
+3. `zenpower`: the hwmon `SVI2_P_*` rails, core and SoC added.
+4. `amdgpu-socket`: on an AMD APU, `power1_average` (or `power1_input`) of the integrated GPU.
+   This is the whole socket: CPU cores, iGPU and SoC. It is used only if the CPU is AMD, there
+   is exactly one `amdgpu` device, that device looks integrated (VRAM vendor `unknown`; discrete
+   cards report their memory maker), and there is no NVIDIA GPU. The panel labels it "apu socket
+   power". `est_total_w` does not add the iGPU's power again.
 
-`est_total_w` ("power · est. total" in the panel) is built from whatever exists (CPU package
-and/or GPU power) and is empty, and the panel block hidden, only when neither is available.
+`est_total_w` (the panel's "power · est. total") is built from whatever is available, CPU
+package power, GPU power or both. It is empty, and the panel block hidden, only when neither exists.
 
 ### NVMe, NPU and AMD GPU sources
 
-Every source is optional: a host without it simply has no such rows, no log lines, and the panel
-hides the section.
+Every source is optional. A host without one gets no rows and no log lines, and the panel hides
+the section.
 
-- **NVMe temperatures**: `sys/class/hwmon/hwmon*` with `name == nvme`; `Composite` becomes
-  `composite_c` and the other `temp*_input` files become `sensors`. Kernels built without
-  `CONFIG_NVME_HWMON` expose nothing there; for those controllers the SMART / Health log is read
-  with an admin ioctl on `/dev/nvmeN`, which normally needs root, so unprivileged runs skip it
-  silently (and never retry).
-- **Intel NPU (`intel_vpu`)**: `npu_busy_time_us` (cumulative; busy % is the delta over the
+- **NVMe temperatures**: hwmon devices named `nvme`. `Composite` becomes `composite_c`; the other
+  `temp*_input` files become `sensors`. Kernels built without `CONFIG_NVME_HWMON` expose nothing
+  there. For those controllers the SMART / Health log is read with an admin ioctl on
+  `/dev/nvmeN`, which normally needs root; without root it is skipped and not retried.
+- **Intel NPU (`intel_vpu`)**: `npu_busy_time_us` (cumulative; busy % is the change over the
   sampling interval), `npu_current_frequency_mhz`, `npu_max_frequency_mhz`,
-  `npu_memory_utilization` (bytes) and the runtime power state. The driver has no power sensor.
-- **AMD NPU (`amdxdna`)**: sysfs offers only `vbnv` (name), `fw_version` and the runtime power
-  state. There is no utilisation, clock or power attribute; if debugfs is readable (normally root
-  only) the current NPU clock is taken from the active pair of `dpm_level`. Everything else stays
-  empty rather than being invented.
-- **AMD GPUs**: `sys/class/drm/card*/device` plus its `amdgpu` hwmon (see `amdgpu.rs` for the
-  exact files). Indices follow the NVIDIA GPUs.
+  `npu_memory_utilization` (bytes) and the runtime power state. There is no power sensor.
+- **AMD NPU (`amdxdna`)**: sysfs has only `vbnv` (name), `fw_version` and the runtime power
+  state. There is no utilization, clock or power attribute. If debugfs is readable (normally
+  root only), the NPU clock comes from the active pair in `dpm_level`. Other fields stay empty.
+- **AMD GPUs**: `sys/class/drm/card*/device` and its `amdgpu` hwmon (files listed in
+  `amdgpu.rs`). Indices follow the NVIDIA GPUs.
 
 ## Files
 
@@ -127,12 +122,12 @@ A daemon holds an `flock` on `daemon.lock` there, so two daemons cannot share a 
 | `metrics.db` | every `--interval` (10 s) | SQLite history (WAL), pruned hourly to `--retain-days` (30) |
 | `current.json` | every `--tick` (2 s) | latest native snapshot (`benchit-telemetry current`) |
 | `latest.json` | every tick | flat panel feed for desktop widgets (also `--panel-json PATH`) |
-| `fast-until.d/<pid>` | by `run` | 30-second leases refreshed while a `run` is alive; while any live one is unexpired, every tick is stored (the old single `fast-until` file is still honoured) |
+| `fast-until.d/<pid>` | by `run` | 30-second leases refreshed while a `run` is alive; while any live one is unexpired, every tick is stored (the old single `fast-until` file is still honored) |
 | `daemon.lock` | daemon | `flock` that stops a second daemon |
 | `exports/` | `export` | CSV or JSON dumps of `samples_wide` for a chosen window (the panel menu writes to `~/benchit-reports/` instead) |
 
 Storage rows are **interval averages**: CPU %, package/platform watts, fault rates and disk and
-network throughput are averaged over the whole `--interval`, and GPU power and utilisation over
+network throughput are averaged over the whole `--interval`, and GPU power and utilization over
 the ticks within it (not just the last tick). In fast mode (a `run` is active) rows are per tick.
 
 ## CLI
@@ -160,8 +155,8 @@ Times (`--from`, `--to`, API `from`/`to`) accept:
 * relative durations: `-15m`, `-90s`, `-7d`, `-90`; a unit without the minus (`2h`) also means
   "2 h ago";
 * `now`;
-* unix seconds, which must be at least `1e8` — a bare small number such as `90` is rejected as
-  ambiguous (write `-90s`), as are `inf`, `nan` and absurd values;
+* unix seconds, at least `1e8`. A bare small number such as `90` is rejected as ambiguous (write
+  `-90s`), as are `inf`, `nan` and absurd values;
 * local timestamps `2026-01-31 08:00[:SS]` (or with `T`); a trailing `Z` or `±HH:MM` makes the
   time absolute. A local time that does not exist (DST gap) is shifted forward by SQLite.
 
@@ -199,7 +194,7 @@ Stable paths live under `/api/v1`; `/metrics/*` and `/marks*` remain as deprecat
 
 | Method | Path (under `/api/v1`) | Description |
 |---|---|---|
-| GET | `/health` (also `/health`) | `200 ok`; `503` while `starting` or `stale` (newest sample older than 3 ticks, e.g. the collector died) |
+| GET | `/health` (also served at `/health` without the prefix) | `200 ok`; `503` while `starting` or `stale` (newest sample older than 3 ticks, e.g. the collector died) |
 | GET | `/current` | latest native snapshot |
 | GET | `/panel` | latest flat panel JSON |
 | GET | `/history?from=-1h&to=now&fields=a,b&step=60&limit=10000` | stored samples; `limit` is capped at 50 000 and a window with more rows is bucketed automatically (`auto_step`, `truncated` in the reply) |
@@ -213,7 +208,7 @@ Stable paths live under `/api/v1`; `/metrics/*` and `/marks*` remain as deprecat
 | POST | `/marks/end` `{"name": "..."}` or `{"id": 1, "exit_code": 0}` | end a mark: 404 unknown id/name, 409 already closed |
 
 Errors are JSON `{"error": ...}` with real status codes: 400 bad input, 403, 404, 409, 421, 503
-(no database, too many concurrent queries — at most 4 run at once), 504 (10 s budget); internal
+(no database, or too many concurrent queries; at most 4 run at once), 504 (10 s budget); internal
 details and file paths are logged, never returned. Bodies over 16 KiB are rejected.
 
 ```sh
@@ -221,22 +216,22 @@ curl -s 'http://127.0.0.1:9184/api/v1/history?from=-10m&fields=cpu_util_pct,gpu_
 ```
 
 **Energy is an estimate.** `energy_est_wh` integrates `est_total_w` (GPU board power plus CPU
-package power *when RAPL is readable* — without it, GPUs only; `energy_sources` says which) with the
+package power when a package source is available; otherwise GPUs only. `energy_sources` says which) with the
 trapezoid rule, and skips any gap longer than three sample intervals (daemon stopped, machine
 suspended) instead of interpolating across it; `coverage_s` is the time actually integrated.
 `platform_energy_est_wh` does the same for whole-platform `platform_w` where RAPL `psys` exists.
 
 ## Database schema (v3)
 
-`samples` — one row per stored sample, primary key `(host, ts)`:
+`samples`: one row per stored sample, primary key `(host, ts)`:
 
 | column | unit | meaning |
 |---|---|---|
 | `ts` | unix s | sample time (`datetime(ts,'unixepoch','localtime')` for local time) |
 | `host` | | short hostname |
 | `cpu_temp_c`, `cpu_temp2_c`, `cpu_temp3_c` | °C | Tctl/package; CCD1 or hottest core; CCD2 |
-| `cpu_util_pct`, `cpu_mhz`, `load1` | %, MHz | |
-| `cpu_pkg_w`, `platform_w` | W | RAPL package / psys (NULL when unreadable) |
+| `cpu_util_pct`, `cpu_mhz`, `load1` | %, MHz | CPU utilization, average clock, 1-minute load average |
+| `cpu_pkg_w`, `platform_w` | W | CPU package power (source in `cpu_pkg_src`); RAPL psys. NULL when unavailable |
 | `gpu_total_w`, `est_total_w` | W | sum of GPU board power; GPUs + CPU package |
 | `mem_total_mb`, `mem_avail_mb`, `mem_used_pct`, `swap_used_mb` | MiB, % | |
 | `majflt_s`, `swpin_s`, `swpout_s` | 1/s | |
@@ -246,20 +241,20 @@ suspended) instead of interpolating across it; `coverage_s` is the time actually
 | `bat_pct`, `bat_w`, `ac_online` | %, W, 0/1 | laptops |
 | `fans_json`, `top_proc`, `flags`, `uptime_s` | | `[{"name","rpm"}]`, `"<MiB>:<comm>"`, space-separated flags |
 | `cpu_pkg_src` | | where `cpu_pkg_w` came from: `powercap-rapl`, `amd_energy`, `zenpower`, `amdgpu-socket` (v3) |
-| `nvme_temp_c` | °C | hottest NVMe composite temperature (v3, NULL without NVMe hwmon) |
-| `npu_busy_pct`, `npu_mhz` | %, MHz | busiest / fastest NPU (v3, NULL without a supporting NPU) |
+| `nvme_temp_c` | °C | hottest NVMe composite temperature (v3; NULL without NVMe hwmon) |
+| `npu_busy_pct`, `npu_mhz` | %, MHz | busiest and fastest NPU (v3; NULL without a supported NPU) |
 
-`gpu_samples` — primary key `(host, ts, idx)`: `name, temp_c, power_w, power_limit_w,
+`gpu_samples`: primary key `(host, ts, idx)`: `name, temp_c, power_w, power_limit_w,
 util_pct, vram_used_mb, vram_total_mb, sm_mhz, mem_mhz, fan_pct, pstate, clk_event_reasons`, and
 (v3) `vendor` (`nvidia`/`amd`) and `integrated` (1 for an iGPU/APU).
 
-`nvme_samples` (v3) — primary key `(host, ts, idx)`: `name, model, composite_c, sensors_json,
-source`. `npu_samples` (v3) — primary key `(host, ts, idx)`: `driver, name, state, busy_pct, mhz,
+`nvme_samples` (v3): primary key `(host, ts, idx)`: `name, model, composite_c, sensors_json,
+source`. `npu_samples` (v3): primary key `(host, ts, idx)`: `driver, name, state, busy_pct, mhz,
 max_mhz, power_w, mem_used_mb, fw_version`. Both stay empty on hosts without the hardware.
 
-`marks` — `id, host, name, t_start, t_end, cmd, exit_code, note`.
-`samples_wide` — view: `local_time`, all `samples` columns, and `gpu0_*` … `gpu3_*` columns.
-`meta` — `schema_version`, `retain_days`, `sample_interval_s`.
+`marks`: `id, host, name, t_start, t_end, cmd, exit_code, note`.
+`samples_wide`: view with `local_time`, all `samples` columns, and `gpu0_*` … `gpu3_*` columns.
+`meta`: `schema_version`, `retain_days`, `sample_interval_s`.
 
 The schema version is `PRAGMA user_version` (v1 = first release, v2 adds the `marks(name, id)`
 index and the four-GPU view, v3 adds the NVMe/NPU tables and the nullable columns above; old rows
@@ -268,7 +263,7 @@ transaction (the first writer does it; read-only commands tell you to start the 
 database written by a **newer** version is refused and left untouched. Marks are kept when
 samples are pruned. Rows hold interval averages, with one-second timestamps.
 
-Example: GPU behaviour during a mark
+Example: GPU behavior during a mark
 
 ```sql
 SELECT g.idx, round(avg(g.power_w),1) AS avg_w, max(g.temp_c) AS max_c,
@@ -280,7 +275,7 @@ WHERE m.name = 'llama-bench' GROUP BY g.idx;
 ## Desktop panels
 
 * **conky**: `contrib/conky/benchit.conkyrc` runs `benchit-telemetry panel --width 44`; text
-  lines are ellipsised to the width, never clipped.
+  lines are ellipsized to the width, never clipped.
 * **Native panel** (`benchit-panel`, crate `benchit-telemetry-panel`, egui): an always-on-top,
   display-only window fed by the daemon's `current.json` (read through `benchit-telemetry-core`),
   with sparklines seeded from `metrics.db`. It sizes itself to its content, stays inside the
@@ -302,7 +297,7 @@ WHERE m.name = 'llama-bench' GROUP BY g.idx;
     `gpu_history` (averaged into `history_step_s` buckets when the window would exceed 10 000
     rows); the PDF report (A4, built-in fonts, generated in Rust by `printpdf`) has the current
     snapshot, the summary tables per metric and GPU, and charts of power, temperature,
-    utilisation and memory;
+    utilization and memory;
   * **Quit panel** closes the panel (the logger keeps running).
 
   **Taskbar indicator.** The panel also registers a StatusNotifierItem (the KDE/AppIndicator
@@ -321,16 +316,16 @@ WHERE m.name = 'llama-bench' GROUP BY g.idx;
   The same files can be written without a window: `benchit-panel --export csv|json|pdf
   [--range 24h] [--out-dir DIR]` prints the path. `benchit-panel --snapshot out.png [--compact]
   [--menu]` renders one frame (optionally with the menu open) to a PNG.
-  It stays above other windows and on every workspace (EWMH always-on-top and sticky, applied after mapping — GNOME ignores the pre-map hint). It runs on X11 (XWayland under GNOME, because Wayland clients cannot position windows) and
+  It stays above other windows and on every workspace (EWMH always-on-top and sticky, applied after mapping, because GNOME ignores the pre-map hint). It runs on X11 (XWayland under GNOME, because Wayland clients cannot position windows) and
   uses Mesa software GL so it never touches a benchmark GPU (`BENCHIT_PANEL_GPU=1` to opt out).
   Needs only runtime libraries that desktops already have (libX11, libGL/libEGL, libxkbcommon);
   fonts Inter and JetBrains Mono are used if installed. Unit: `contrib/systemd/benchit-panel.service`.
 
 ## Crates
 
-* `benchit-telemetry-core` — library: `Collector`, `Snapshot` model, `Store`, panel renderers.
-* `benchit-telemetry` — binary: daemon, API (`benchit_telemetry::api::router`), CLI.
-* `benchit-telemetry-panel` — binary `benchit-panel`: native desktop panel.
+* `benchit-telemetry-core`: library: `Collector`, `Snapshot` model, `Store`, panel renderers.
+* `benchit-telemetry`: binary: daemon, API (`benchit_telemetry::api::router`), CLI.
+* `benchit-telemetry-panel`: binary `benchit-panel`: native desktop panel.
 
 ## Development
 

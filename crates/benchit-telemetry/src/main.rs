@@ -498,7 +498,7 @@ fn run_command(ctx: &Ctx, name: &str, command: &[String]) -> Result<i32> {
     drop(_lease);
     match s.summary(t0.floor() as i64, t1.ceil() as i64) {
         Ok(sm) => print_summary(&s, &sm, Some(&format!("{name} (exit {code})"))),
-        Err(e) => eprintln!("benchit-telemetry: could not summarise: {e:#}"),
+        Err(e) => eprintln!("benchit-telemetry: could not summarize: {e:#}"),
     }
     Ok(code)
 }

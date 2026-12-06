@@ -7,7 +7,7 @@
 //! |---|---|
 //! | `util_pct` | `device/gpu_busy_percent` |
 //! | `vram_used_mb` / `vram_total_mb` | `device/mem_info_vram_used` / `_total` (bytes) |
-//! | `temp_c` | hwmon `temp*_input` labelled `edge` (else `temp1`) |
+//! | `temp_c` | hwmon `temp*_input` labeled `edge` (else `temp1`) |
 //! | `power_w` | hwmon `power1_average`, else `power1_input` (µW) |
 //! | `power_limit_w` | hwmon `power1_cap` (µW) |
 //! | `sm_mhz` / `mem_mhz` | hwmon `freq1_input` (sclk) / `freq2_input` (mclk) in Hz, else the `*` line of `pp_dpm_sclk` / `pp_dpm_mclk` |

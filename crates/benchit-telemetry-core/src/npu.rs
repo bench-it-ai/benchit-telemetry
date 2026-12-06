@@ -1,13 +1,13 @@
 //! NPU (neural processing unit) statistics from `/sys/class/accel`.
 //!
-//! Only what each kernel driver actually exposes is reported; every other field stays `None`.
+//! Only what each kernel driver exposes is reported; every other field stays `None`.
 //!
 //! * **`intel_vpu`** (Intel Core Ultra NPU) publishes, in the PCI device directory:
 //!   `npu_busy_time_us` (cumulative busy time, turned into a busy % over the sampling
 //!   interval), `npu_current_frequency_mhz`, `npu_max_frequency_mhz` and
 //!   `npu_memory_utilization` (bytes). It has no power or temperature sensor.
 //! * **`amdxdna`** (AMD XDNA, Ryzen AI) publishes `vbnv` (name), `device_type` and
-//!   `fw_version` and standard runtime-PM state. There is no utilisation, frequency or power
+//!   `fw_version` and standard runtime-PM state. There is no utilization, frequency or power
 //!   attribute in sysfs. If debugfs happens to be readable (normally root only), the current
 //!   NPU clock is taken from the active `[npuclk,hclk]` pair of `accel/*/dpm_level`.
 use crate::model::Npu;

@@ -176,7 +176,7 @@ impl Doc {
         self.y = PAGE_H - bottom + 14.0;
     }
 
-    /// Serialise all pages (with a footer) to PDF bytes, dated `created` (unix seconds).
+    /// Serialize all pages (with a footer) to PDF bytes, dated `created` (unix seconds).
     pub fn finish(mut self, created: i64) -> Vec<u8> {
         self.page_break();
         let n = self.pages.len();

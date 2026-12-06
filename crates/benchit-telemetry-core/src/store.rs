@@ -261,7 +261,7 @@ pub struct Summary {
     pub energy_est_wh: Option<f64>,
     /// Which sources fed `energy_est_wh`: `gpu` and/or `cpu_pkg`.
     pub energy_sources: Vec<String>,
-    /// Seconds of the window actually covered by the energy integral.
+    /// Seconds of the window covered by the energy integral.
     pub coverage_s: i64,
     /// Same integral over `platform_w` (whole-platform RAPL "psys"), where the machine has it.
     pub platform_energy_est_wh: Option<f64>,
@@ -993,7 +993,7 @@ pub fn export_to_dir(
     Ok(path)
 }
 
-/// Quote a text cell for CSV, and neutralise spreadsheet formula injection (`=`, `+`, `-`, `@`,
+/// Quote a text cell for CSV, and neutralize spreadsheet formula injection (`=`, `+`, `-`, `@`,
 /// tab or CR at the start of text such as `top_proc` or a mark's command line).
 fn csv_escape(s: &str) -> String {
     let mut cell = s.to_string();
@@ -1417,7 +1417,7 @@ mod tests {
         let p = s.npu_history(0, 2_000_000, 0, 10).unwrap();
         assert_eq!((p[0]["driver"].as_str(), p[0]["busy_pct"].as_f64()), (Some("intel_vpu"), Some(12.5)));
         assert_eq!(s.npu_history(0, 2_000_000, 60, 10).unwrap()[0]["mhz"], 800.0);
-        // summaries include NVMe temperature; hosts without NVMe simply have no such metric
+        // summaries include NVMe temperature; hosts without NVMe have no such metric
         let sm = s.summary(0, 2_000_000).unwrap();
         assert!(sm.metrics.iter().any(|m| m.field == "nvme_temp_c"));
         // pruning also clears the new tables

@@ -104,7 +104,7 @@ fn signal_survives(sig: i32, expect_exit: i32, expect_note: &str) {
     // the lease exists while the benchmark is (about to be) running, and the mark is open
     wait_for("lease", || leases(d.path()) == 1);
     wait_for("open mark", || marks(d.path()).iter().any(|m| m.t_end.is_none()));
-    // SAFETY: signalling the child process we spawned.
+    // SAFETY: signaling the child process we spawned.
     unsafe { libc::kill(pid as i32, sig) };
     let st = wait_exit(child);
     use std::os::unix::process::ExitStatusExt;
@@ -215,7 +215,7 @@ fn a_signal_during_the_pre_start_wait_still_closes_everything() {
     let child = spawn_run_sleeping(d.path(), "early");
     let pid = child.id();
     wait_for("lease", || leases(d.path()) == 1);
-    // SAFETY: signalling the child process we spawned (it is still in its pre-start wait).
+    // SAFETY: signaling the child process we spawned (it is still in its pre-start wait).
     unsafe { libc::kill(pid as i32, libc::SIGTERM) };
     let st = wait_exit(child);
     assert_eq!(st.code(), Some(143));

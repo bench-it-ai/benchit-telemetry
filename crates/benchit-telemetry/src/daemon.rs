@@ -67,7 +67,7 @@ pub fn lock_dir(dir: &Path) -> Result<std::fs::File> {
     Ok(f)
 }
 
-/// Mean GPU power/utilisation over the ticks of one storage interval (GPU values are point
+/// Mean GPU power/utilization over the ticks of one storage interval (GPU values are point
 /// samples, so a 2 s tick would otherwise stand in for the whole 10 s).
 #[derive(Default)]
 struct GpuAcc {
@@ -419,7 +419,7 @@ mod tests {
         let c = cfg(d.path());
         let db = c.db.clone();
         let dir = d.path().to_path_buf();
-        // run the real loop on a thread; it never returns, so it is simply abandoned at the end
+        // run the real loop on a thread; it never returns, so it is abandoned at the end
         std::thread::spawn(move || {
             let _ = run(c);
         });

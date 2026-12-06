@@ -5,7 +5,7 @@
 //! (Show/Hide panel, Compact, Copy stats, exports, Quit). It runs inside the panel process on
 //! ksni's own thread and talks to the egui loop over a channel, so the panel can always be
 //! brought back from the taskbar. GNOME Shell needs the "AppIndicator and KStatusNotifierItem
-//! Support" extension to display it; without a tray host the item simply waits for one.
+//! Support" extension to display it; without a tray host the item waits for one.
 use crate::menu::Action;
 use crate::report::Format;
 use benchit_telemetry_core::model::Snapshot;
@@ -89,7 +89,7 @@ pub fn tip(snap: Option<&Snapshot>, age_s: f64, unit: TempUnit) -> String {
     lines.join("\n")
 }
 
-/// 22x22 ARGB32 icon: three rising bars (so the item is recognisable even without a label).
+/// 22x22 ARGB32 icon: three rising bars (so the item is recognizable even without a label).
 pub fn icon() -> Icon {
     const N: i32 = 22;
     let mut data = vec![0u8; (N * N * 4) as usize];

@@ -5,7 +5,7 @@
 //! future and refreshes it while alive, so a crashed or `kill -9`'d `run` costs at most one
 //! lease length of fast mode, never days. The daemon takes the latest expiry over all leases,
 //! ignoring expired ones and ones whose process is gone, and deletes those. The old single
-//! `fast-until` file is still honoured.
+//! `fast-until` file is still honored.
 use crate::paths;
 use std::path::{Path, PathBuf};
 
@@ -31,7 +31,7 @@ pub fn remove(dir: &Path, pid: u32) {
 }
 
 fn pid_alive(pid: u32) -> bool {
-    // SAFETY: signal 0 only checks that the process exists and can be signalled.
+    // SAFETY: signal 0 only checks that the process exists and can be signaled.
     let r = unsafe { libc::kill(pid as i32, 0) };
     r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }

@@ -330,11 +330,11 @@ fn series(rows: &[Map<String, Value>], field: &str) -> Vec<(f64, f64)> {
 
 /// Charts in the report: (field, title, unit).
 const CHARTS: [(&str, &str, &str); 6] = [
-    ("est_total_w", "Estimated total power (GPUs + CPU package, whichever are available)", "W"),
+    ("est_total_w", "Estimated total power (GPUs + CPU package)", "W"),
     ("gpu_total_w", "GPU board power, all GPUs", "W"),
-    ("cpu_pkg_w", "CPU package power (RAPL, amd_energy, zenpower or APU socket)", "W"),
+    ("cpu_pkg_w", "CPU package power", "W"),
     ("cpu_temp_c", "CPU temperature", "C"),
-    ("cpu_util_pct", "CPU utilisation", "%"),
+    ("cpu_util_pct", "CPU utilization", "%"),
     ("mem_used_pct", "Memory used", "%"),
 ];
 

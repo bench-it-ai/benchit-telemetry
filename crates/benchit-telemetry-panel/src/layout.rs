@@ -215,17 +215,17 @@ pub fn render<C: Canvas>(c: &mut C, m: &Model, h: &Hist, compact: bool) -> f32 {
             r.readout(1, y, "pkg power", "n/a", "", DIM, 22.0);
         }
     }
-    r.readout(2, y, "load", &f0(s.cpu.util_pct, 0), "%", FG, 22.0);
+    r.readout(2, y, "util", &f0(s.cpu.util_pct, 0), "%", FG, 22.0);
     y = yy;
     if !compact {
         let mut bits = vec![format!("{} MHz", s.cpu.mhz.unwrap_or(0.0) as i64)];
         if let Some(t) = s.cpu.temp2_c {
-            bits.push(format!("{} {:.1}°", if s.cpu.temp3_c.is_some() { "CCD1" } else { "HOT" }, t));
+            bits.push(format!("{} {:.1}°", if s.cpu.temp3_c.is_some() { "CCD1" } else { "HOT CORE" }, t));
         }
         if let Some(t) = s.cpu.temp3_c {
             bits.push(format!("CCD2 {t:.1}°"));
         }
-        bits.push(format!("LA {}", s.cpu.load1.map(|l| l.to_string()).unwrap_or_else(|| "--".into())));
+        bits.push(format!("LOAD AVG {}", s.cpu.load1.map(|l| l.to_string()).unwrap_or_else(|| "--".into())));
         r.c.text(PAD, y, &bits.join("   "), &Style::new(6.5, DIM).face(Face::Mono).raw().max(IW));
         y += 14.0;
         let hot = s.cpu.temp_c.is_some_and(|t| t >= 85.0);
@@ -345,7 +345,7 @@ pub fn render<C: Canvas>(c: &mut C, m: &Model, h: &Hist, compact: bool) -> f32 {
             if let Some(fw) = &n.fw_version {
                 bits.push(format!("fw {fw}"));
             }
-            bits.push("no utilisation counters".to_string());
+            bits.push("no utilization counters".to_string());
             r.c.text(PAD, y, &bits.join("   "), &Style::new(6.5, DIM).face(Face::Mono).raw().max(IW));
             y += 14.0;
         } else {
@@ -659,7 +659,7 @@ mod tests {
         assert!(t.contains("nvme  ·  temp") && t.contains("nvme0") && t.contains("41"), "{t}");
         assert!(t.contains("npu 0") && t.contains("busy") && t.contains("clock"), "{t}");
         // amdxdna exposes no counters: no busy/clock/power readouts are invented for it
-        assert!(t.contains("npu 1") && t.contains("no utilisation counters") && t.contains("fw 1.1.2.65"), "{t}");
+        assert!(t.contains("npu 1") && t.contains("no utilization counters") && t.contains("fw 1.1.2.65"), "{t}");
         assert!(!t.contains("power") || t.contains("pkg power"), "no NPU power readout: {t}");
     }
 

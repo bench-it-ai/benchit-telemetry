@@ -1,7 +1,7 @@
 //! NVIDIA GPU sampling.
 //!
 //! * Primary backend: NVML through `nvml-wrapper` (cargo feature `nvml`, on by default). The
-//!   library (`libnvidia-ml.so.1`) is loaded at run time, so a machine without NVIDIA simply
+//!   library (`libnvidia-ml.so.1`) is loaded at run time, so a machine without NVIDIA
 //!   falls through to the next backend.
 //! * Fallback: `nvidia-smi --query-gpu=...`, with an exit-status check, a timeout, and a field
 //!   ladder that copes with drivers older than R535 (`clocks_event_reasons` was

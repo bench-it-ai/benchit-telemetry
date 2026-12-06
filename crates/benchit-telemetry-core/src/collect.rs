@@ -492,7 +492,7 @@ fn hwmons(dir: &Path) -> Vec<(String, PathBuf)> {
     v
 }
 
-fn labelled(dir: &Path, prefix: &str) -> Vec<(String, PathBuf)> {
+fn labeled(dir: &Path, prefix: &str) -> Vec<(String, PathBuf)> {
     let mut v: Vec<(String, PathBuf)> = fs::read_dir(dir)
         .map(|rd| {
             rd.flatten()
@@ -515,7 +515,7 @@ fn labelled(dir: &Path, prefix: &str) -> Vec<(String, PathBuf)> {
 fn discover_temps(hwmon: &Path) -> TempSources {
     let mons = hwmons(hwmon);
     if let Some((_, d)) = mons.iter().find(|(n, _)| n == "k10temp") {
-        let l = labelled(d, "temp");
+        let l = labeled(d, "temp");
         let get = |want: &str| l.iter().find(|(lab, _)| lab == want).map(|(_, p)| p.clone());
         return TempSources {
             t1: get("Tctl").or_else(|| l.first().map(|x| x.1.clone())),
@@ -525,7 +525,7 @@ fn discover_temps(hwmon: &Path) -> TempSources {
         };
     }
     if let Some((_, d)) = mons.iter().find(|(n, _)| n == "coretemp") {
-        let l = labelled(d, "temp");
+        let l = labeled(d, "temp");
         let pkg = l.iter().find(|(lab, _)| lab.starts_with("Package")).map(|(_, p)| p.clone());
         return TempSources {
             t1: pkg.or_else(|| l.first().map(|x| x.1.clone())),
@@ -536,7 +536,7 @@ fn discover_temps(hwmon: &Path) -> TempSources {
     }
     for vendor in ["alienware_wmi", "zenpower", "cpu_thermal", "thinkpad", "asus", "dell_smm", "acpitz"] {
         if let Some((_, d)) = mons.iter().find(|(n, _)| n == vendor) {
-            let l = labelled(d, "temp");
+            let l = labeled(d, "temp");
             let cpu = l.iter().find(|(lab, _)| lab.eq_ignore_ascii_case("cpu")).map(|(_, p)| p.clone());
             return TempSources { t1: cpu.or_else(|| l.first().map(|x| x.1.clone())), ..Default::default() };
         }
@@ -545,7 +545,7 @@ fn discover_temps(hwmon: &Path) -> TempSources {
 }
 
 fn hottest(dir: &Path) -> Option<f64> {
-    labelled(dir, "temp")
+    labeled(dir, "temp")
         .iter()
         .filter(|(label, _)| !label.starts_with("Package"))
         .filter_map(|(_, p)| read_u64(p))
@@ -582,7 +582,7 @@ fn fans(hwmon: &Path) -> Vec<Fan> {
         if prefer.as_ref().is_some_and(|p| p != dir) {
             continue;
         }
-        for (label, p) in labelled(dir, "fan") {
+        for (label, p) in labeled(dir, "fan") {
             if let Some(rpm) = read_u64(&p) {
                 let label =
                     if label.starts_with("fan") && prefer.is_none() { format!("{name}/{label}") } else { label };

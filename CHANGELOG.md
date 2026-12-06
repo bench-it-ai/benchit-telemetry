@@ -2,20 +2,28 @@
 
 ## Unreleased
 
-- NVMe temperatures per drive (hwmon `nvme` composite + sensors; SMART-log ioctl fallback that
-  needs root and is skipped silently otherwise): `nvme_temp_c` in `samples`, per-drive rows in the
-  new `nvme_samples` table, `GET /api/v1/nvme`, an `nvme` panel section and tooltip lines.
-- NPU statistics: Intel `intel_vpu` (busy % from `npu_busy_time_us`, clock, max clock, memory) and
-  AMD `amdxdna` (name, firmware, power state, NPU clock only when debugfs is readable). New
-  `npu_samples` table, `GET /api/v1/npus` and an `npu` panel section showing only real fields.
-- AMD GPUs through `amdgpu` sysfs/hwmon (temp, busy %, VRAM, clocks, power, cap, fan), including
-  APU iGPUs such as the Radeon 890M; `gpu_samples.vendor` / `integrated`.
-- CPU package power without root: after readable RAPL, fall back to `amd_energy`/`zenergy`,
-  `zenpower`, then the APU socket power from the integrated GPU's hwmon (`cpu.pkg_src` /
-  `cpu_pkg_src` names the source). `est_total_w` and the panel's total are computed from whatever
-  is available (no double counting of an APU's iGPU) and hidden only when nothing is.
-- Database schema v3 (additive migration: new nullable columns and tables; old rows stay
-  readable). `--no-gpu` now also skips the AMD sysfs reader.
+- Copy pass over docs, panel labels, doc comments and CLI text: US spelling throughout
+  (utilization, labeled, honored, behavior, signaling, summarize, license, defense), typos
+  fixed, filler and em dashes removed. The CPU readout in the panel is now labeled "util" (it
+  shows utilization, not load), "LA" is "LOAD AVG", and the NPU placeholder reads "no
+  utilization counters". Chart titles in the PDF report are shorter. Fixed the unclosed `<n>`
+  in the `benchit-panel --range` help so `cargo doc -D warnings` passes. No JSON, CSV or API keys
+  were renamed (they already used `util`, `pct` and `busy`), so no aliases were needed.
+- NVMe temperatures per drive: `nvme_temp_c` in `samples`, per-drive rows in the new
+  `nvme_samples` table, `GET /api/v1/nvme`, an `nvme` panel section and tooltip lines. Source is
+  the hwmon `nvme` composite and sensors, with a SMART-log ioctl fallback that needs root and is
+  skipped without it.
+- NPU statistics: Intel `intel_vpu` (busy % from `npu_busy_time_us`, clock, max clock, memory)
+  and AMD `amdxdna` (name, firmware, power state, clock only if debugfs is readable). New
+  `npu_samples` table, `GET /api/v1/npus` and an `npu` panel section that shows only real fields.
+- AMD GPUs through `amdgpu` sysfs and hwmon (temperature, busy %, VRAM, clocks, power, cap, fan),
+  including APU iGPUs such as the Radeon 890M. New `gpu_samples.vendor` and `integrated`.
+- CPU package power without root. If RAPL is unreadable, fall back to `amd_energy` or `zenergy`,
+  then `zenpower`, then the APU socket power from the integrated GPU's hwmon. `cpu.pkg_src`
+  (`cpu_pkg_src`) names the source. `est_total_w` and the panel total use whatever is available,
+  never count an APU's iGPU twice, and are hidden only when nothing is.
+- Database schema v3 (additive: new nullable columns and tables; old rows stay readable).
+  `--no-gpu` now also skips the AMD sysfs reader.
 
 - Panel taskbar indicator (StatusNotifierItem via `ksni`): label shows live CPU and GPU
   temperatures (`CPU 62° GPU 55°/48°`), left-click shows/hides the panel, and its menu mirrors
@@ -73,7 +81,7 @@ Fixes for every blocker and major finding (and most minors) of the review of the
   for marks, 503 for a missing database), no paths in errors, `/api/v1` paths, `/health` goes 503
   when stale or starting.
 - Storage: rows hold averages over the whole interval, GPU power/util are averaged over the ticks;
-  energy no longer spans gaps, is labelled `energy_est_wh` with `energy_sources` and `coverage_s`.
+  energy no longer spans gaps, is labeled `energy_est_wh` with `energy_sources` and `coverage_s`.
 - GPU: NVML (feature `nvml`, default) with an `nvidia-smi` fallback, a field ladder for pre-R535
   drivers, exit-status check with exponential backoff, collection on its own thread with a
   timeout, runtime-suspended hybrid-laptop dGPUs are never woken.
