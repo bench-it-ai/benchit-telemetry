@@ -242,6 +242,8 @@ struct Panel {
     tray_rx: Option<mpsc::Receiver<tray::Cmd>>,
     /// Last view pushed to the indicator.
     tray_view: tray::View,
+    /// False while the indicator has no host to show it (no StatusNotifierWatcher on the bus).
+    tray_hosted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Energy and cost figures, refreshed in the background.
     energy: energy::Energy,
     /// Cost per kWh text box in the menu.
@@ -322,7 +324,14 @@ impl Panel {
                 self.cfg.compact = self.compact;
                 self.save_cfg();
             }
-            menu::Action::Hide => self.set_hidden(ctx, true),
+            menu::Action::Hide => {
+                if self.tray_hosted.load(Ordering::SeqCst) {
+                    self.set_hidden(ctx, true);
+                } else {
+                    // Nothing would show the indicator, so hiding would strand the panel.
+                    self.say("no taskbar host: enable the AppIndicator extension to hide the panel");
+                }
+            }
             menu::Action::CopyStats => match self.feed.as_ref() {
                 Some(f) => {
                     ctx.copy_text(report::stats_text(&f.snapshot, self.unit));
@@ -428,7 +437,8 @@ impl Panel {
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         let view = self.tray_view();
-        let ind = tray::Indicator::new(view.clone(), tx, std::sync::Arc::new(move || ctx.request_repaint()));
+        let wake = std::sync::Arc::new(move || ctx.request_repaint());
+        let ind = tray::Indicator::new(view.clone(), tx, wake, self.tray_hosted.clone());
         // Keep the item even if no tray host is running yet; it registers once one appears.
         match ind.assume_sni_available(true).spawn() {
             Ok(h) => {
@@ -766,6 +776,7 @@ fn main() -> Result<()> {
         tray: None,
         tray_rx: None,
         tray_view: Default::default(),
+        tray_hosted: std::sync::Arc::new(true.into()),
         energy: Default::default(),
         cost_edit: Default::default(),
     };
@@ -866,6 +877,7 @@ mod tests {
             tray: None,
             tray_rx: None,
             tray_view: Default::default(),
+            tray_hosted: std::sync::Arc::new(true.into()),
             energy: Default::default(),
             cost_edit: Default::default(),
         }
@@ -945,6 +957,22 @@ mod tests {
         on_signal(libc::SIGUSR1);
         pass(&ctx, |ctx| p.tick(ctx));
         assert!(!p.hidden);
+    }
+
+    /// Without a taskbar host nothing could bring a hidden panel back, so the menu refuses.
+    #[test]
+    fn hide_is_refused_without_a_taskbar_host() {
+        let d = tempfile::tempdir().unwrap();
+        let mut p = panel(d.path(), d.path());
+        let ctx = egui::Context::default();
+        p.tray_hosted.store(false, Ordering::SeqCst);
+        let out = pass(&ctx, |ctx| p.act(ctx, menu::Action::Hide));
+        assert!(!p.hidden);
+        assert!(!viewport_cmds(&out).contains(&ViewportCommand::Visible(false)));
+        assert!(p.toast.as_ref().is_some_and(|(m, _)| m.contains("AppIndicator")));
+        p.tray_hosted.store(true, Ordering::SeqCst);
+        pass(&ctx, |ctx| p.act(ctx, menu::Action::Hide));
+        assert!(p.hidden);
     }
 
     #[test]
