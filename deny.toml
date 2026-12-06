@@ -1,4 +1,4 @@
-# cargo-deny policy: advisories, licences and sources. Run `cargo deny check`.
+# cargo-deny policy: advisories, licenses and sources. Run `cargo deny check`.
 [advisories]
 yanked = "deny"
 # zbus 5 helper crates, folded into zbus 6 (no vulnerability). They come in via ksni (taskbar

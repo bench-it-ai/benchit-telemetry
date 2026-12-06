@@ -5,13 +5,13 @@
 //! 1. `powercap-rapl`: `sys/class/powercap/intel-rapl:N/energy_uj` for the `package` zone
 //!    (Intel, and AMD Zen through `intel_rapl_msr`). Since Linux 5.10 the file is `0400 root`
 //!    unless an administrator relaxes it (e.g. with a udev rule), so it is often unreadable.
-//! 2. `amd_energy` (also `zenergy`): hwmon `energy*_input` labelled `Esocket*`, a cumulative µJ counter.
+//! 2. `amd_energy` (also `zenergy`): hwmon `energy*_input` labeled `Esocket*`, a cumulative µJ counter.
 //! 3. `zenpower`: hwmon `power*_input` (µW), the SVI2 core and SoC rails added together.
 //! 4. `amdgpu-socket`: on an AMD **APU** the integrated GPU's hwmon `power1_average` /
 //!    `power1_input` is the whole socket's power (CPU cores, iGPU and SoC), the only power
 //!    figure an unprivileged user can read there. It is used only when the CPU is AMD, there is
 //!    exactly one amdgpu device and it is an iGPU, and no NVIDIA GPU is present. The figure is
-//!    labelled with its source so nobody mistakes it for CPU-core-only power.
+//!    labeled with its source so nobody mistakes it for CPU-core-only power.
 use crate::amdgpu;
 use crate::sysfs::*;
 use std::path::{Path, PathBuf};
@@ -178,7 +178,7 @@ mod tests {
         amd_card(r, false, "power1_average", "30500000\n");
         let (s, _) = discover(r);
         let s = s.unwrap();
-        // root can read mode-000 files, so only assert the fallback when the file is really unreadable
+        // root can read mode-000 files, so only assert the fallback when the file is unreadable
         if std::fs::read_to_string(r.join("sys/class/powercap/intel-rapl:0/energy_uj")).is_err() {
             assert_eq!(s.src(), "amdgpu-socket");
             assert_eq!(s.instant_watts(), Some(30.5));

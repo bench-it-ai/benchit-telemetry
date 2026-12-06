@@ -219,7 +219,7 @@ async fn limits_are_capped_and_big_windows_are_bucketed() {
     }
     let st = AppState::new(db, "t".into(), Arc::new(RwLock::new(Some(snap(now)))), Arc::new(RwLock::new(None)));
     let app = router(st);
-    // an absurd limit is clamped, not honoured
+    // an absurd limit is clamped, not honored
     let (c, v) = call(app.clone(), get("/api/v1/history?from=-1h&limit=99999999&fields=cpu_util_pct")).await;
     assert_eq!(c, StatusCode::OK);
     assert!(v["limit"].as_u64().unwrap() as usize <= MAX_LIMIT);

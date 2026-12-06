@@ -143,7 +143,7 @@ pub struct NvmeSensor {
     pub temp_c: f64,
 }
 
-/// One NPU. Only fields the driver really exposes are filled; the rest stay `None`.
+/// One NPU. Only fields the driver exposes are filled; the rest stay `None`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Npu {
     pub idx: u32,

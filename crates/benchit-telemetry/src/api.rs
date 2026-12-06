@@ -4,7 +4,7 @@
 //!
 //! The API is **unauthenticated** and meant for the local machine only. It exposes the
 //! hostname, CPU/GPU models, mount paths (which reveal `$HOME`), the largest process name and
-//! the command lines of benchmark marks. Defences:
+//! the command lines of benchmark marks. Defenses:
 //!
 //! * `serve`/`--listen` default to loopback;
 //! * every request must carry a `Host` whose name is `localhost`, `127.0.0.1`, `[::1]` or an
@@ -234,7 +234,7 @@ pub fn router(state: AppState) -> Router {
 }
 
 /// Run blocking database work with a bounded number of concurrent queries. The permit moves
-/// into the worker, so it is released only when the query really finishes (even if the client
+/// into the worker, so it is released only when the query finishes (even if the client
 /// gave up or the request timed out).
 async fn blocking<T: Send + 'static>(
     st: &AppState,

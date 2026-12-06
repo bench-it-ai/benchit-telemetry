@@ -1,6 +1,6 @@
 //! # benchit-telemetry-core
 //!
-//! Linux workstation telemetry for benchmarking: CPU (utilisation, clocks, temperatures,
+//! Linux workstation telemetry for benchmarking: CPU (utilization, clocks, temperatures,
 //! RAPL package/platform power), memory and swap pressure, disk and network throughput,
 //! filesystem usage, fans, battery, and NVIDIA GPUs (via `nvidia-smi`).
 //!

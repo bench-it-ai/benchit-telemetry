@@ -210,7 +210,7 @@ mod tests {
     }
 
     #[test]
-    fn two_drives_and_unlabelled_temp1() {
+    fn two_drives_and_unlabeled_temp1() {
         let d = tempfile::tempdir().unwrap();
         let r = d.path();
         for (h, t) in [("hwmon1", "30000"), ("hwmon2", "50000")] {

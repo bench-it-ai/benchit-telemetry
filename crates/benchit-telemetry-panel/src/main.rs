@@ -55,7 +55,7 @@ struct Args {
     /// path and exit (no window).
     #[arg(long, value_name = "FORMAT", value_parser = parse_format)]
     export: Option<report::Format>,
-    /// With --export: history window (1h, 24h, 7d, 30d, or any <n>h / <n>d).
+    /// With --export: history window (1h, 24h, 7d, 30d, or any `Nh` or `Nd`).
     #[arg(long, default_value = "24h", value_parser = parse_range)]
     range: benchit_telemetry_core::ExportRange,
     /// With --export: output directory (default: $BENCHIT_REPORTS_DIR or ~/benchit-reports).
@@ -102,7 +102,7 @@ fn pid_file() -> PathBuf {
     }
 }
 
-/// `--show` / `--hide`: signal the panel named in the pid file (only if that pid really is
+/// `--show` / `--hide`: signal the panel named in the pid file (only if that pid is
 /// benchit-panel).
 fn signal_panel(sig: libc::c_int) -> Result<()> {
     let p = pid_file();
