@@ -329,6 +329,37 @@ async fn health_reports_starting_and_stale() {
 }
 
 #[tokio::test]
+async fn partial_v3_database_is_503_until_a_writer_heals_it_then_nvme_and_npus_work() {
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("metrics.db");
+    benchit_telemetry_core::store::write_partial_v3_fixture(&db).unwrap();
+    let state = |db: std::path::PathBuf| {
+        AppState::new(db, "test".into(), Arc::new(RwLock::new(Some(snap(1)))), Arc::new(RwLock::new(None)))
+    };
+    for path in ["/api/v1/nvme?from=-1h", "/api/v1/npus?from=-1h"] {
+        let (c, _) = call(router(state(db.clone())), get(path)).await;
+        assert_eq!(c, StatusCode::SERVICE_UNAVAILABLE, "{path}: incomplete schema, not a 500");
+    }
+    // the daemon opens the store for writing and heals the file in place
+    let mut s = Store::open(&db).unwrap();
+    let now = benchit_telemetry_core::timefmt::now();
+    let mut sn = snap(now);
+    sn.nvme = vec![benchit_telemetry_core::model::Nvme {
+        name: "nvme0".into(),
+        composite_c: Some(40.0),
+        ..Default::default()
+    }];
+    sn.npus = vec![benchit_telemetry_core::model::Npu { idx: 0, busy_pct: Some(2.0), ..Default::default() }];
+    s.insert(&sn).unwrap();
+    for (path, key) in [("/api/v1/nvme?from=-5m", "composite_c"), ("/api/v1/npus?from=-5m", "busy_pct")] {
+        let (c, v) = call(router(state(db.clone())), get(path)).await;
+        assert_eq!(c, StatusCode::OK, "{path}: {v}");
+        assert_eq!(v["count"], 1, "{v}");
+        assert!(v["rows"][0][key].is_number(), "{v}");
+    }
+}
+
+#[tokio::test]
 async fn a_newer_schema_is_an_internal_error_without_details() {
     let (d, st) = setup();
     rusqlite_set_user_version(&d.path().join("metrics.db"), 99);

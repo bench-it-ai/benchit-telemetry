@@ -644,18 +644,14 @@ fn battery(ps: &Path) -> Option<Battery> {
 
 /// GPU board power + CPU package power (both estimates; see `energy_sources` in summaries).
 /// Computed from whatever is available; `None` only when there is neither a GPU power reading
-/// nor a CPU package reading. When the package power is the APU socket power (`amdgpu-socket`)
-/// it already includes the integrated GPU, so that GPU is not added a second time.
+/// nor a CPU package reading. An integrated GPU's hwmon power is the whole APU socket (CPU, iGPU
+/// and SoC), not board power, so integrated GPUs never count toward `gpu_total_w` or the
+/// estimated total. The CPU package power covers them: it is the socket reading itself
+/// (`amdgpu-socket`) or RAPL, which includes the iGPU too.
 pub fn recompute_totals(s: &mut Snapshot) {
-    s.gpu_total_w = (!s.gpus.is_empty()).then(|| round(s.gpus.iter().filter_map(|g| g.power_w).sum::<f64>(), 1));
-    let socket = s.cpu.pkg_src.as_deref() == Some("amdgpu-socket") && s.cpu.pkg_w.is_some();
-    let gpu_for_total: Option<f64> = if socket {
-        let dgpu: Vec<f64> = s.gpus.iter().filter(|g| g.integrated != Some(true)).filter_map(|g| g.power_w).collect();
-        (!dgpu.is_empty()).then(|| dgpu.iter().sum())
-    } else {
-        s.gpu_total_w
-    };
-    s.est_total_w = match (gpu_for_total, s.cpu.pkg_w) {
+    let boards: Vec<&Gpu> = s.gpus.iter().filter(|g| g.integrated != Some(true)).collect();
+    s.gpu_total_w = (!boards.is_empty()).then(|| round(boards.iter().filter_map(|g| g.power_w).sum::<f64>(), 1));
+    s.est_total_w = match (s.gpu_total_w, s.cpu.pkg_w) {
         (None, None) => None,
         (g, c) => Some(round(g.unwrap_or(0.0) + c.unwrap_or(0.0), 1)),
     };
@@ -935,7 +931,8 @@ mod tests {
         assert_eq!(s.cpu.pkg_src.as_deref(), Some("amdgpu-socket"));
         assert_eq!(s.gpus.len(), 1);
         assert_eq!((s.gpus[0].vendor.as_deref(), s.gpus[0].integrated), (Some("amd"), Some(true)));
-        assert_eq!(s.gpu_total_w, Some(30.5));
+        assert_eq!(s.gpu_total_w, None, "an iGPU's power is socket power, not board power");
+        assert_eq!(s.gpus[0].power_w, Some(30.5), "the iGPU row keeps the reading (shown as socket power)");
         assert_eq!(s.est_total_w, Some(30.5), "socket power already includes the iGPU: not counted twice");
         assert!(s.nvme.is_empty() && s.nvme_temp_c.is_none() && s.npus.is_empty());
         // the stored interval snapshot keeps the point reading
@@ -944,6 +941,34 @@ mod tests {
         let st2 = c.interval_snapshot(&s2, 1e6);
         assert_eq!(st.cpu.pkg_w, Some(30.5));
         assert_eq!(st2.cpu.pkg_w, Some(30.5));
+    }
+
+    #[test]
+    fn strix_point_layout_is_an_apu_and_the_igpu_is_not_summed() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        amd_basic(r);
+        // no mem_info_vram_vendor, 2 GiB carve-out, 53 W reported by amdgpu
+        crate::amdgpu::fixtures::amd_card_with(r, None, "0x150e", 2147483648, "power1_input", "53000000\n");
+        let s = quiet(r).sample();
+        assert_eq!(s.gpus[0].integrated, Some(true));
+        assert_eq!((s.cpu.pkg_w, s.cpu.pkg_src.as_deref()), (Some(53.0), Some("amdgpu-socket")));
+        assert_eq!((s.gpu_total_w, s.est_total_w), (None, Some(53.0)));
+    }
+
+    #[test]
+    fn rapl_package_power_plus_an_igpu_does_not_double_count() {
+        let mut s = Snapshot {
+            gpus: vec![
+                Gpu { idx: 0, power_w: Some(40.0), integrated: None, ..Default::default() },
+                Gpu { idx: 1, power_w: Some(25.0), integrated: Some(true), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        s.cpu.pkg_w = Some(30.0);
+        s.cpu.pkg_src = Some("powercap-rapl".into());
+        recompute_totals(&mut s);
+        assert_eq!((s.gpu_total_w, s.est_total_w), (Some(40.0), Some(70.0)));
     }
 
     #[test]

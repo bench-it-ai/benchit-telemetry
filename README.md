@@ -80,10 +80,16 @@ Without the udev rule, `pkg_w` comes from the first of these that works. The nam
 2. `amd_energy` (or `zenergy`): the hwmon `Esocket*` energy counter.
 3. `zenpower`: the hwmon `SVI2_P_*` rails, core and SoC added.
 4. `amdgpu-socket`: on an AMD APU, `power1_average` (or `power1_input`) of the integrated GPU.
-   This is the whole socket: CPU cores, iGPU and SoC. It is used only if the CPU is AMD, there
-   is exactly one `amdgpu` device, that device looks integrated (VRAM vendor `unknown`; discrete
-   cards report their memory maker), and there is no NVIDIA GPU. The panel labels it "apu socket
-   power". `est_total_w` does not add the iGPU's power again.
+   This is the whole socket: CPU cores, iGPU and SoC. It is used only if the CPU is AMD and
+   exactly one `amdgpu` device is integrated. An NVIDIA dGPU does not block it (the APU reports
+   its own socket; the NVIDIA card is on a separate rail). The panel labels it "apu socket
+   power". An iGPU's reading is socket power, not board power, so integrated GPUs are left out of
+   `gpu_total_w` and `est_total_w`. The iGPU row still shows its value, labeled "socket power".
+
+   A GPU counts as integrated by these signals, first match wins: `mem_info_vram_vendor` names a
+   memory maker (discrete); it is empty or `unknown` (integrated); the PCI device ID is a known
+   APU (integrated; Strix Point has no `mem_info_vram_vendor` file at all); otherwise an AMD CPU,
+   a VRAM carve-out of 4 GiB or less and no `pp_dpm_pcie` file. Anything else is discrete.
 
 `est_total_w` (the panel's "power · est. total") is built from whatever is available, CPU
 package power, GPU power or both. It is empty, and the panel block hidden, only when neither exists.
@@ -232,7 +238,7 @@ suspended) instead of interpolating across it; `coverage_s` is the time actually
 | `cpu_temp_c`, `cpu_temp2_c`, `cpu_temp3_c` | °C | Tctl/package; CCD1 or hottest core; CCD2 |
 | `cpu_util_pct`, `cpu_mhz`, `load1` | %, MHz | CPU utilization, average clock, 1-minute load average |
 | `cpu_pkg_w`, `platform_w` | W | CPU package power (source in `cpu_pkg_src`); RAPL psys. NULL when unavailable |
-| `gpu_total_w`, `est_total_w` | W | sum of GPU board power; GPUs + CPU package |
+| `gpu_total_w`, `est_total_w` | W | sum of discrete GPU board power (integrated GPUs excluded); that plus CPU package power |
 | `mem_total_mb`, `mem_avail_mb`, `mem_used_pct`, `swap_used_mb` | MiB, % | |
 | `majflt_s`, `swpin_s`, `swpout_s` | 1/s | |
 | `root_used_gb`, `root_total_gb`, `root_used_pct`, `home_*` | GB, % | `home_*` NULL when `$HOME` is on `/` |
@@ -258,9 +264,11 @@ max_mhz, power_w, mem_used_mb, fw_version`. Both stay empty on hosts without the
 
 The schema version is `PRAGMA user_version` (v1 = first release, v2 adds the `marks(name, id)`
 index and the four-GPU view, v3 adds the NVMe/NPU tables and the nullable columns above; old rows
-read as NULL there). Opening a database with an older version migrates it in one
-transaction (the first writer does it; read-only commands tell you to start the daemon); a
-database written by a **newer** version is refused and left untouched. Marks are kept when
+read as NULL there). A writer checks the schema on every open, whatever `user_version` says,
+and creates any missing table, index or column and rebuilds the view in one transaction, so a
+database left half-migrated by an earlier build is repaired in place. Inserts name their
+columns. Read-only commands and the API answer 503 and tell you to start the daemon while the
+schema is incomplete. A database written by a **newer** version is refused and left untouched. Marks are kept when
 samples are pruned. Rows hold interval averages, with one-second timestamps.
 
 Example: GPU behavior during a mark

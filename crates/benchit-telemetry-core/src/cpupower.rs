@@ -9,9 +9,11 @@
 //! 3. `zenpower`: hwmon `power*_input` (µW), the SVI2 core and SoC rails added together.
 //! 4. `amdgpu-socket`: on an AMD **APU** the integrated GPU's hwmon `power1_average` /
 //!    `power1_input` is the whole socket's power (CPU cores, iGPU and SoC), the only power
-//!    figure an unprivileged user can read there. It is used only when the CPU is AMD, there is
-//!    exactly one amdgpu device and it is an iGPU, and no NVIDIA GPU is present. The figure is
-//!    labeled with its source so nobody mistakes it for CPU-core-only power.
+//!    figure an unprivileged user can read there. It is used only when the CPU is AMD and there
+//!    is exactly one integrated amdgpu device (see [`amdgpu::is_integrated`]). Discrete AMD cards
+//!    are ignored. An NVIDIA dGPU does not matter: the APU's SMU reports its own socket, and the
+//!    NVIDIA card sits on a separate power rail. The figure is labeled with its source so nobody
+//!    mistakes it for CPU-core-only power.
 use crate::amdgpu;
 use crate::sysfs::*;
 use std::path::{Path, PathBuf};
@@ -85,10 +87,6 @@ fn is_amd_cpu(root: &Path) -> bool {
         .is_some_and(|c| c.lines().any(|l| l.starts_with("vendor_id") && l.contains("AuthenticAMD")))
 }
 
-fn has_nvidia(root: &Path) -> bool {
-    !crate::gpu::nvidia_pci(root).is_empty()
-}
-
 /// Non-RAPL package power sources, in order. `None` if nothing readable exists.
 pub fn discover_fallback(root: &Path) -> Option<PkgSource> {
     let mons = hwmon_dirs(&root.join("sys/class/hwmon"));
@@ -117,13 +115,12 @@ pub fn discover_fallback(root: &Path) -> Option<PkgSource> {
         }
     }
     // APU socket power through the integrated GPU
-    if is_amd_cpu(root) && !has_nvidia(root) {
+    if is_amd_cpu(root) {
         let devs = amdgpu::discover(root);
-        if let [d] = devs.as_slice() {
-            if d.integrated {
-                if let Some(p) = amdgpu::power_path(d) {
-                    return Some(PkgSource::Instant { paths: vec![p], src: "amdgpu-socket" });
-                }
+        let mut igpus = devs.iter().filter(|d| d.integrated);
+        if let (Some(d), None) = (igpus.next(), igpus.next()) {
+            if let Some(p) = amdgpu::power_path(d) {
+                return Some(PkgSource::Instant { paths: vec![p], src: "amdgpu-socket" });
             }
         }
     }
@@ -199,7 +196,7 @@ mod tests {
     }
 
     #[test]
-    fn amdgpu_fallback_is_refused_for_dgpu_intel_cpu_or_nvidia() {
+    fn amdgpu_fallback_is_refused_for_dgpu_or_intel_cpu() {
         let d = tempfile::tempdir().unwrap();
         let r = d.path();
         cpuinfo(r, "AuthenticAMD");
@@ -209,12 +206,41 @@ mod tests {
         cpuinfo(d2.path(), "GenuineIntel");
         amd_card(d2.path(), false, "power1_average", "1000000\n");
         assert!(discover(d2.path()).0.is_none(), "Intel CPU + AMD iGPU is not an APU socket");
-        let d3 = tempfile::tempdir().unwrap();
-        cpuinfo(d3.path(), "AuthenticAMD");
-        amd_card(d3.path(), false, "power1_average", "1000000\n");
-        w(d3.path(), "sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n");
-        w(d3.path(), "sys/bus/pci/devices/0000:01:00.0/class", "0x030000\n");
-        assert!(discover(d3.path()).0.is_none(), "an NVIDIA dGPU means the amdgpu power is not the socket");
+    }
+
+    #[test]
+    fn strix_point_layout_without_vram_vendor_uses_socket_power() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        cpuinfo(r, "AuthenticAMD");
+        amd_card_with(r, None, "0x150e", 2147483648, "power1_input", "53000000\n");
+        w(r, "sys/devices/pci0000:00/0000:c4:00.0/hwmon/hwmon7/power1_average", "52000000\n");
+        for (i, n) in ["acpitz", "r8169", "r8169", "k10temp", "mt7925_phy0"].iter().enumerate() {
+            w(r, &format!("sys/class/hwmon/hwmon{}/name", i + 10), &format!("{n}\n"));
+        }
+        let s = discover(r).0.unwrap();
+        assert_eq!((s.src(), s.instant_watts()), ("amdgpu-socket", Some(52.0)), "power1_average comes first");
+    }
+
+    #[test]
+    fn nvidia_dgpu_next_to_an_apu_does_not_block_socket_power() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        cpuinfo(r, "AuthenticAMD");
+        amd_card_with(r, None, "0x1681", 536870912, "power1_average", "18000000\n");
+        w(r, "sys/bus/pci/devices/0000:01:00.0/vendor", "0x10de\n");
+        w(r, "sys/bus/pci/devices/0000:01:00.0/class", "0x030000\n");
+        let s = discover(r).0.unwrap();
+        assert_eq!((s.src(), s.instant_watts()), ("amdgpu-socket", Some(18.0)));
+    }
+
+    #[test]
+    fn dgpu_without_vram_vendor_file_is_not_a_socket() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        cpuinfo(r, "AuthenticAMD");
+        amd_card_with(r, None, "0x73ff", 8 << 30, "power1_average", "100000000\n");
+        assert!(discover(r).0.is_none());
     }
 
     #[test]

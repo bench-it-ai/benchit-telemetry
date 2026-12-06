@@ -70,17 +70,6 @@ CREATE INDEX IF NOT EXISTS gpu_samples_ts ON gpu_samples(ts);
 CREATE INDEX IF NOT EXISTS marks_name ON marks(name, id);
 "#;
 
-/// Columns added after v2 (`ALTER TABLE ... ADD COLUMN`, always at the end, all nullable), so old
-/// rows stay readable with NULL in the new columns.
-const V3_COLUMNS: &[(&str, &str, &str)] = &[
-    ("samples", "cpu_pkg_src", "TEXT"),
-    ("samples", "nvme_temp_c", "REAL"),
-    ("samples", "npu_busy_pct", "REAL"),
-    ("samples", "npu_mhz", "REAL"),
-    ("gpu_samples", "vendor", "TEXT"),
-    ("gpu_samples", "integrated", "INTEGER"),
-];
-
 const V3_TABLES: &str = r#"
 CREATE TABLE IF NOT EXISTS nvme_samples(
   ts INTEGER NOT NULL, host TEXT NOT NULL, idx INTEGER NOT NULL, name TEXT, model TEXT,
@@ -94,20 +83,115 @@ CREATE INDEX IF NOT EXISTS nvme_samples_ts ON nvme_samples(ts);
 CREATE INDEX IF NOT EXISTS npu_samples_ts ON npu_samples(ts);
 "#;
 
-fn migrate_v3(conn: &Connection) -> Result<()> {
-    for (table, col, ty) in V3_COLUMNS {
-        let have: bool = conn
-            .prepare(&format!("PRAGMA table_info({table})"))?
-            .query_map([], |r| r.get::<_, String>(1))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-            .iter()
-            .any(|c| c == col);
-        if !have {
-            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {ty}"), [])?;
+/// Columns added after v2, always at the end and nullable, so `ALTER TABLE ... ADD COLUMN` can
+/// add them to an existing table and old rows read NULL. They are appended to the pristine
+/// `samples` / `gpu_samples` definitions here instead of editing [`TABLES`], which keeps that
+/// script identical to what v1 and v2 databases were created with.
+const V3_COLUMNS: &[(&str, &str, &str)] = &[
+    ("samples", "cpu_pkg_src", "TEXT"),
+    ("samples", "nvme_temp_c", "REAL"),
+    ("samples", "npu_busy_pct", "REAL"),
+    ("samples", "npu_mhz", "REAL"),
+    ("gpu_samples", "vendor", "TEXT"),
+    ("gpu_samples", "integrated", "INTEGER"),
+];
+
+/// Column names, in order, written by [`Store::insert`]. Inserts name their columns so the
+/// physical column order of an old or partially migrated database does not matter.
+const SAMPLE_COLS: &str = "ts,host,cpu_temp_c,cpu_temp2_c,cpu_temp3_c,cpu_util_pct,cpu_mhz,load1,cpu_pkg_w,platform_w,\
+    gpu_total_w,est_total_w,mem_total_mb,mem_avail_mb,mem_used_pct,swap_used_mb,majflt_s,swpin_s,swpout_s,\
+    root_used_gb,root_total_gb,root_used_pct,home_used_gb,home_total_gb,home_used_pct,\
+    disk_read_mbs,disk_write_mbs,disk_busy_pct,net_rx_mbs,net_tx_mbs,bat_pct,bat_w,ac_online,\
+    fans_json,top_proc,flags,uptime_s,cpu_pkg_src,nvme_temp_c,npu_busy_pct,npu_mhz";
+const GPU_COLS: &str =
+    "ts,host,idx,name,temp_c,power_w,power_limit_w,util_pct,vram_used_mb,vram_total_mb,sm_mhz,mem_mhz,\
+    fan_pct,pstate,clk_event_reasons,vendor,integrated";
+const NVME_COLS: &str = "ts,host,idx,name,model,composite_c,sensors_json,source";
+const NPU_COLS: &str = "ts,host,idx,driver,name,state,busy_pct,mhz,max_mhz,power_w,mem_used_mb,fw_version";
+
+/// `(table, column, declared type)` of every column the current schema expects, read from a
+/// pristine in-memory database so the table definitions stay the single source of truth.
+fn expected_columns() -> &'static Vec<(String, String, String)> {
+    static COLS: std::sync::OnceLock<Vec<(String, String, String)>> = std::sync::OnceLock::new();
+    COLS.get_or_init(|| {
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        conn.execute_batch(TABLES).expect("TABLES");
+        for (t, c, ty) in V3_COLUMNS {
+            conn.execute(&format!("ALTER TABLE {t} ADD COLUMN {c} {ty}"), []).expect("V3_COLUMNS");
+        }
+        conn.execute_batch(V3_TABLES).expect("V3_TABLES");
+        let mut out = Vec::new();
+        for t in ["samples", "gpu_samples", "nvme_samples", "npu_samples", "marks", "meta"] {
+            let mut st = conn.prepare(&format!("PRAGMA table_info({t})")).expect("table_info");
+            let rows = st
+                .query_map([], |r| Ok((t.to_string(), r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+                .expect("table_info rows");
+            out.extend(rows.map(|r| r.expect("row")));
+        }
+        out
+    })
+}
+
+fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
+    Ok(conn
+        .prepare(&format!("PRAGMA table_info({table})"))?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Add every expected column a table lacks (`ALTER TABLE ... ADD COLUMN`). Returns how many.
+fn heal_columns(conn: &Connection) -> Result<usize> {
+    let mut added = 0;
+    let mut cache: std::collections::HashMap<String, Vec<String>> = Default::default();
+    for (table, col, ty) in expected_columns() {
+        if !cache.contains_key(table) {
+            cache.insert(table.clone(), table_columns(conn, table)?);
+        }
+        if !cache[table].iter().any(|c| c == col) {
+            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {ty}"), [])
+                .with_context(|| format!("adding column {table}.{col}"))?;
+            added += 1;
         }
     }
-    conn.execute_batch(V3_TABLES)?;
-    Ok(())
+    Ok(added)
+}
+
+/// True when the database already has the current schema: version markers, every table and
+/// column, the indexes and a `samples_wide` view that covers every `samples` column. Read-only.
+fn schema_is_current(conn: &Connection) -> Result<bool> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version != SCHEMA_VERSION {
+        return Ok(false);
+    }
+    let names = |kind: &str| -> Result<Vec<String>> {
+        Ok(conn
+            .prepare("SELECT name FROM sqlite_master WHERE type=?1")?
+            .query_map([kind], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    };
+    let (tables, indexes, views) = (names("table")?, names("index")?, names("view")?);
+    let want_tables = ["samples", "gpu_samples", "marks", "meta", "nvme_samples", "npu_samples"];
+    let want_indexes = ["samples_ts", "gpu_samples_ts", "marks_name", "nvme_samples_ts", "npu_samples_ts"];
+    if !want_tables.iter().all(|t| tables.iter().any(|x| x == t))
+        || !want_indexes.iter().all(|i| indexes.iter().any(|x| x == i))
+        || !views.iter().any(|v| v == "samples_wide")
+    {
+        return Ok(false);
+    }
+    let mut have: std::collections::HashMap<&str, Vec<String>> = Default::default();
+    for t in want_tables {
+        have.insert(t, table_columns(conn, t)?);
+    }
+    if !expected_columns().iter().all(|(t, c, _)| have[t.as_str()].iter().any(|x| x == c)) {
+        return Ok(false);
+    }
+    let wide = table_columns(conn, "samples_wide")?;
+    if !have["samples"].iter().all(|c| wide.contains(c)) {
+        return Ok(false);
+    }
+    let meta: Option<String> =
+        conn.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0)).optional()?;
+    Ok(meta.as_deref() == Some(&SCHEMA_VERSION.to_string()))
 }
 
 /// Number of GPUs exposed as `gpuN_*` columns in `samples_wide`.
@@ -129,7 +213,11 @@ fn wide_view_sql() -> String {
     )
 }
 
-/// Create or migrate the schema. Runs only when `user_version` is not current.
+/// Create or repair the schema. Safe to run on any database, whatever its `user_version`:
+/// a quick read-only check returns early when everything is already there. Otherwise one
+/// transaction creates missing tables and indexes, adds every missing column, rebuilds the
+/// `samples_wide` view and only then writes `meta.schema_version` and `user_version`. This heals
+/// a database an earlier partial v3 build marked as v3 without finishing the migration.
 fn init_schema(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version > SCHEMA_VERSION {
@@ -138,15 +226,15 @@ fn init_schema(conn: &Connection) -> Result<()> {
              refusing to touch it"
         );
     }
-    if version == SCHEMA_VERSION {
+    if schema_is_current(conn)? {
         return Ok(());
     }
-    // 0 = fresh database, or a v1 database from before user_version was used; 1 = v1.
-    // CREATE ... IF NOT EXISTS makes the same script both "create" and "migrate v1 -> v2";
-    // `migrate_v3` only adds what an older database lacks.
+    // 0 = fresh database, or a v1 database from before user_version was used; 1 and 2 = older
+    // builds; 3 = current, possibly left incomplete by a partial build.
     let tx = conn.unchecked_transaction()?;
     tx.execute_batch(TABLES)?;
-    migrate_v3(&tx)?;
+    tx.execute_batch(V3_TABLES)?;
+    heal_columns(&tx)?;
     tx.execute_batch(&wide_view_sql())?;
     tx.execute("INSERT OR REPLACE INTO meta VALUES('schema_version', ?1)", params![SCHEMA_VERSION.to_string()])?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -234,6 +322,22 @@ pub const NPU_FIELDS: &[&str] = &["busy_pct", "mhz", "max_mhz", "power_w", "mem_
 #[doc(hidden)]
 pub fn raw_connection(path: &Path) -> Result<Connection> {
     Ok(Connection::open(path)?)
+}
+
+/// Write the exact database an earlier partial v3 build left behind (test helper): the v2
+/// tables and index, only `samples.nvme_temp_c` added, no `cpu_pkg_src` or `npu_*` columns, no
+/// `nvme_samples` / `npu_samples` tables, yet `user_version` and `meta.schema_version` say 3.
+/// Holds one old row.
+#[doc(hidden)]
+pub fn write_partial_v3_fixture(path: &Path) -> Result<()> {
+    let c = Connection::open(path)?;
+    c.execute_batch(TABLES)?;
+    c.execute("ALTER TABLE samples ADD COLUMN nvme_temp_c REAL", [])?;
+    c.execute("INSERT INTO samples(ts,host,cpu_util_pct,nvme_temp_c) VALUES(1000,'h',42.0,40.0)", [])?;
+    c.execute("INSERT INTO gpu_samples(ts,host,idx,name,power_w) VALUES(1000,'h',0,'G',100.0)", [])?;
+    c.execute("INSERT OR REPLACE INTO meta VALUES('schema_version','3')", [])?;
+    c.pragma_update(None, "user_version", 3)?;
+    Ok(())
 }
 
 pub struct Store {
@@ -348,9 +452,9 @@ fn row_to_map(row: &rusqlite::Row, cols: &[String]) -> rusqlite::Result<Map<Stri
 }
 
 impl Store {
-    /// Open (creating or migrating if needed) the database at `path`. Schema work happens only
-    /// when `user_version` differs from [`SCHEMA_VERSION`], so routine opens (marks, the API)
-    /// take no write lock for DDL.
+    /// Open (creating, migrating or repairing if needed) the database at `path`. The schema is
+    /// checked with read-only queries and only changed when something is missing, whatever
+    /// `user_version` says, so routine opens (marks, the API) take no write lock for DDL.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         if let Some(dir) = path.parent() {
@@ -398,9 +502,9 @@ impl Store {
         if version > SCHEMA_VERSION {
             bail!("database schema v{version} was written by a newer benchit-telemetry (this build understands up to v{SCHEMA_VERSION})");
         }
-        if version < SCHEMA_VERSION {
+        if version < SCHEMA_VERSION || !schema_is_current(&conn)? {
             return Err(Unavailable(
-                "database schema is older than this build; start the daemon (or any writing command) once to migrate it".into(),
+                "database schema is older than this build or incomplete; start the daemon (or any writing command) once to migrate it".into(),
             )
             .into());
         }
@@ -429,8 +533,8 @@ impl Store {
         let flags = (!s.flags.is_empty()).then(|| s.flags.join(" "));
         let bat = s.battery.as_ref();
         tx.execute(
-            "INSERT OR REPLACE INTO samples VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,\
-             ?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41)",
+            &format!("INSERT OR REPLACE INTO samples({SAMPLE_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,\
+             ?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41)"),
             rusqlite::params![
                 s.ts,
                 s.host,
@@ -478,13 +582,15 @@ impl Store {
         for (i, d) in s.nvme.iter().enumerate() {
             let sensors = (!d.sensors.is_empty()).then(|| serde_json::to_string(&d.sensors)).transpose()?;
             tx.execute(
-                "INSERT OR REPLACE INTO nvme_samples VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                &format!("INSERT OR REPLACE INTO nvme_samples({NVME_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)"),
                 rusqlite::params![s.ts, s.host, i as i64, d.name, d.model, d.composite_c, sensors, d.source],
             )?;
         }
         for n in &s.npus {
             tx.execute(
-                "INSERT OR REPLACE INTO npu_samples VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                &format!(
+                    "INSERT OR REPLACE INTO npu_samples({NPU_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)"
+                ),
                 rusqlite::params![
                     s.ts,
                     s.host,
@@ -503,7 +609,7 @@ impl Store {
         }
         for g in &s.gpus {
             tx.execute(
-                "INSERT OR REPLACE INTO gpu_samples VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                &format!("INSERT OR REPLACE INTO gpu_samples({GPU_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)"),
                 rusqlite::params![
                     s.ts,
                     s.host,
@@ -1334,6 +1440,74 @@ mod tests {
             s.conn.query_row("SELECT count(*) FROM sqlite_master WHERE name='marks_name'", [], |r| r.get(0)).unwrap();
         assert_eq!(idx, 1);
         assert!(Store::open_readonly(&p).is_ok());
+    }
+
+    #[test]
+    fn partial_v3_database_is_healed_and_accepts_inserts() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("partial.db");
+        write_partial_v3_fixture(&p).unwrap();
+        {
+            // the fixture really is the broken shape: 38 columns, no v3 tables
+            let c = Connection::open(&p).unwrap();
+            assert_eq!(table_columns(&c, "samples").unwrap().len(), 38);
+            assert!(table_columns(&c, "nvme_samples").unwrap().is_empty());
+            assert!(!schema_is_current(&c).unwrap());
+        }
+        let ro = Store::open_readonly(&p).err().expect("incomplete schema must not be served");
+        assert!(ro.downcast_ref::<Unavailable>().is_some(), "503, not a 500: {ro}");
+
+        let mut s = Store::open(&p).unwrap();
+        assert_eq!(s.status().unwrap().schema_version, 3);
+        assert_eq!(s.meta("schema_version").unwrap().as_deref(), Some("3"));
+        {
+            let c = Connection::open(&p).unwrap();
+            assert!(schema_is_current(&c).unwrap());
+            assert_eq!(table_columns(&c, "samples").unwrap().len(), 41);
+            assert_eq!(table_columns(&c, "gpu_samples").unwrap().len(), 17);
+            let wide = table_columns(&c, "samples_wide").unwrap();
+            assert!(wide.iter().any(|c| c == "npu_mhz"), "the view was rebuilt with the new columns");
+        }
+        // old rows survive; new columns read NULL
+        let rows = s.history(0, 2000, &["cpu_util_pct".into(), "nvme_temp_c".into(), "npu_mhz".into()], 0, 10).unwrap();
+        assert_eq!((rows[0]["cpu_util_pct"].as_f64(), rows[0]["nvme_temp_c"].as_f64()), (Some(42.0), Some(40.0)));
+        assert!(rows[0]["npu_mhz"].is_null());
+        // a full snapshot inserts, including the NVMe and NPU rows, and the endpoints' queries work
+        let mut sn = snap(2000, 5.0);
+        sn.cpu.pkg_src = Some("amdgpu-socket".into());
+        sn.nvme_temp_c = Some(41.0);
+        sn.nvme = vec![crate::model::Nvme { name: "nvme0".into(), composite_c: Some(41.0), ..Default::default() }];
+        sn.npus = vec![crate::model::Npu { idx: 0, busy_pct: Some(3.0), mhz: Some(800.0), ..Default::default() }];
+        s.insert(&sn).unwrap();
+        assert_eq!(s.count().unwrap(), 2);
+        assert_eq!(s.nvme_history(0, 3000, 0, 10).unwrap().len(), 1);
+        assert_eq!(s.npu_history(0, 3000, 0, 10).unwrap().len(), 1);
+        let h = s.history(1500, 3000, &["cpu_pkg_src".into(), "npu_busy_pct".into()], 0, 10).unwrap();
+        assert_eq!((h[0]["cpu_pkg_src"].as_str(), h[0]["npu_busy_pct"].as_f64()), (Some("amdgpu-socket"), Some(3.0)));
+        // healing is idempotent, and a healthy database takes the read-only fast path
+        drop(s);
+        assert_eq!(Store::open(&p).unwrap().count().unwrap(), 2);
+        assert!(Store::open_readonly(&p).is_ok());
+    }
+
+    #[test]
+    fn insert_names_its_columns_so_physical_order_does_not_matter() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("odd.db");
+        write_partial_v3_fixture(&p).unwrap();
+        {
+            // a later partial build added the columns in a different order than a fresh database
+            let c = Connection::open(&p).unwrap();
+            c.execute("ALTER TABLE samples ADD COLUMN npu_mhz REAL", []).unwrap();
+            c.execute("ALTER TABLE samples ADD COLUMN cpu_pkg_src TEXT", []).unwrap();
+        }
+        let mut s = Store::open(&p).unwrap();
+        let mut sn = snap(2000, 5.0);
+        sn.cpu.pkg_src = Some("zenpower".into());
+        sn.npus = vec![crate::model::Npu { idx: 0, mhz: Some(900.0), ..Default::default() }];
+        s.insert(&sn).unwrap();
+        let h = s.history(1500, 3000, &["cpu_pkg_src".into(), "npu_mhz".into()], 0, 10).unwrap();
+        assert_eq!((h[0]["cpu_pkg_src"].as_str(), h[0]["npu_mhz"].as_f64()), (Some("zenpower"), Some(900.0)));
     }
 
     #[test]

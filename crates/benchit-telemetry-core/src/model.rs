@@ -117,7 +117,8 @@ pub struct Gpu {
     /// `nvidia` or `amd` (absent for rows written before this field existed).
     #[serde(default)]
     pub vendor: Option<String>,
-    /// True for an iGPU/APU graphics block (its power is part of the CPU socket power).
+    /// True for an iGPU/APU graphics block. Its hwmon power is the CPU socket power, so it is left
+    /// out of `gpu_total_w`.
     #[serde(default)]
     pub integrated: Option<bool>,
 }
