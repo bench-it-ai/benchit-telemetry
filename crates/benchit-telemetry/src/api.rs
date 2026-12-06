@@ -336,20 +336,35 @@ fn window(s: &Store, q: &Range) -> Result<(i64, i64), ApiError> {
 }
 
 /// Clamp `limit`, and pick a bucket `step` automatically when the window would otherwise hold
-/// more rows than `limit`. Returns `(limit, step)`.
-fn shape(s: &Store, q: &Range, from: i64, to: i64) -> (usize, i64) {
+/// more rows than `limit`. `devices` is how many rows each timestamp produces (GPUs, drives or
+/// NPUs in the window; 1 for `samples`), so a multi-device table still fits the whole window
+/// into `limit` rows. Returns `(limit, step)`.
+fn shape(s: &Store, q: &Range, from: i64, to: i64, devices: usize) -> (usize, i64) {
     let limit = q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let mut step = q.step.unwrap_or(0).clamp(0, MAX_STEP);
     if step == 0 {
         let interval: f64 = s.meta("sample_interval_s").ok().flatten().and_then(|v| v.parse().ok()).unwrap_or(10.0);
-        let rows = ((to - from) as f64 / interval.max(1.0)) as usize;
-        if rows > limit {
-            // round up to a whole number of storage intervals
-            let raw = (to - from) as f64 / limit as f64;
-            step = ((raw / interval.max(1.0)).ceil() * interval.max(1.0)) as i64;
+        let interval = interval.max(1.0);
+        let devices = devices.max(1) as f64;
+        let rows = (to - from) as f64 / interval * devices;
+        if rows > limit as f64 {
+            // buckets that fit `limit` rows across all devices, rounded up to whole storage
+            // intervals; one bucket is kept spare because buckets are aligned to multiples of
+            // `step`, so a window that does not start on one touches an extra partial bucket
+            let buckets = ((limit as f64 / devices).floor() - 1.0).max(1.0);
+            let raw = (to - from) as f64 / buckets;
+            step = ((raw / interval).ceil() * interval) as i64;
         }
     }
     (limit, step.clamp(0, MAX_STEP))
+}
+
+/// Run a row query with `limit + 1` so `truncated` is exact, then trim to `limit`.
+fn limited<T>(limit: usize, f: impl FnOnce(usize) -> anyhow::Result<Vec<T>>) -> Result<(Vec<T>, bool), ApiError> {
+    let mut rows = f(limit + 1)?;
+    let truncated = rows.len() > limit;
+    rows.truncate(limit);
+    Ok((rows, truncated))
 }
 
 async fn history(State(st): State<AppState>, Query(q): Query<Range>) -> ApiResult<Value> {
@@ -368,11 +383,11 @@ async fn history(State(st): State<AppState>, Query(q): Query<Range>) -> ApiResul
         if fields.len() > MAX_FIELDS {
             return Err(bad(format!("at most {MAX_FIELDS} fields per request")));
         }
-        let (limit, step) = shape(&s, &q, from, to);
-        let rows = s.history(from, to, &fields, step, limit)?;
+        let (limit, step) = shape(&s, &q, from, to, 1);
+        let (rows, truncated) = limited(limit, |n| s.history(from, to, &fields, step, n))?;
         Ok(json!({
             "from": from, "to": to, "step": step, "auto_step": q.step.unwrap_or(0) == 0 && step > 0,
-            "limit": limit, "count": rows.len(), "truncated": rows.len() >= limit, "rows": rows
+            "limit": limit, "count": rows.len(), "truncated": truncated, "rows": rows
         }))
     })
     .await?;
@@ -384,12 +399,13 @@ async fn gpus(State(st): State<AppState>, Query(q): Query<Range>) -> ApiResult<V
     let v = blocking(&st, move || {
         let s = Store::open_readonly(&st2.db)?;
         let (from, to) = window(&s, &q)?;
-        // several GPUs share each timestamp, so budget rows per GPU
-        let (limit, step) = shape(&s, &q, from, to);
-        let rows = s.gpu_history(from, to, q.idx, step, limit)?;
+        // several GPUs share each timestamp, so budget rows across all of them
+        let devices = s.device_count(store::DeviceTable::Gpu, from, to, q.idx)?;
+        let (limit, step) = shape(&s, &q, from, to, devices);
+        let (rows, truncated) = limited(limit, |n| s.gpu_history(from, to, q.idx, step, n))?;
         Ok(json!({
             "from": from, "to": to, "step": step, "limit": limit, "count": rows.len(),
-            "truncated": rows.len() >= limit, "rows": rows
+            "truncated": truncated, "rows": rows
         }))
     })
     .await?;
@@ -401,11 +417,12 @@ async fn nvme(State(st): State<AppState>, Query(q): Query<Range>) -> ApiResult<V
     let v = blocking(&st, move || {
         let s = Store::open_readonly(&st2.db)?;
         let (from, to) = window(&s, &q)?;
-        let (limit, step) = shape(&s, &q, from, to);
-        let rows = s.nvme_history(from, to, step, limit)?;
+        let devices = s.device_count(store::DeviceTable::Nvme, from, to, None)?;
+        let (limit, step) = shape(&s, &q, from, to, devices);
+        let (rows, truncated) = limited(limit, |n| s.nvme_history(from, to, step, n))?;
         Ok(json!({
             "from": from, "to": to, "step": step, "limit": limit, "count": rows.len(),
-            "truncated": rows.len() >= limit, "rows": rows
+            "truncated": truncated, "rows": rows
         }))
     })
     .await?;
@@ -417,11 +434,12 @@ async fn npus(State(st): State<AppState>, Query(q): Query<Range>) -> ApiResult<V
     let v = blocking(&st, move || {
         let s = Store::open_readonly(&st2.db)?;
         let (from, to) = window(&s, &q)?;
-        let (limit, step) = shape(&s, &q, from, to);
-        let rows = s.npu_history(from, to, step, limit)?;
+        let devices = s.device_count(store::DeviceTable::Npu, from, to, None)?;
+        let (limit, step) = shape(&s, &q, from, to, devices);
+        let (rows, truncated) = limited(limit, |n| s.npu_history(from, to, step, n))?;
         Ok(json!({
             "from": from, "to": to, "step": step, "limit": limit, "count": rows.len(),
-            "truncated": rows.len() >= limit, "rows": rows
+            "truncated": truncated, "rows": rows
         }))
     })
     .await?;

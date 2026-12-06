@@ -124,7 +124,8 @@ pub struct WindowEnergy {
 /// One hour of the forecast.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ForecastHour {
-    /// Start of the hour (unix seconds).
+    /// Start of this forecast hour (unix seconds): `now + k * 3600` for the k-th hour, so hours
+    /// are counted from `now`, not aligned to the clock.
     pub ts: i64,
     pub w: f64,
     pub kwh: f64,

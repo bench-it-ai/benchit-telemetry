@@ -99,11 +99,12 @@ fn smart_ioctl(dev: &Path) -> Option<Vec<u8>> {
         timeout_ms: u32,
         result: u32,
     }
+    const _: () = assert!(std::mem::size_of::<AdminCmd>() == 72);
     // _IOWR('N', 0x41, struct nvme_admin_cmd) with a 72-byte struct
     const NVME_IOCTL_ADMIN_CMD: u64 = 0xC048_4E41;
     let f = std::fs::OpenOptions::new().read(true).open(dev).ok()?;
     let mut buf = vec![0u8; 512];
-    let cmd = AdminCmd {
+    let mut cmd = AdminCmd {
         opcode: 0x02, // Get Log Page
         nsid: 0xffff_ffff,
         addr: buf.as_mut_ptr() as u64,
@@ -112,9 +113,10 @@ fn smart_ioctl(dev: &Path) -> Option<Vec<u8>> {
         timeout_ms: 1000,
         ..Default::default()
     };
-    // SAFETY: `cmd` matches the kernel's struct nvme_admin_cmd (72 bytes) and `addr` points at a
-    // live 512-byte buffer for the whole call; the fd stays open until the ioctl returns.
-    let rc = unsafe { libc::ioctl(f.as_raw_fd(), NVME_IOCTL_ADMIN_CMD as _, &cmd as *const AdminCmd) };
+    // SAFETY: `cmd` matches the kernel's struct nvme_admin_cmd (72 bytes, checked above) and is
+    // passed mutably because the ioctl is _IOWR (the kernel writes `result` back); `addr` points
+    // at a live 512-byte buffer for the whole call; the fd stays open until the ioctl returns.
+    let rc = unsafe { libc::ioctl(f.as_raw_fd(), NVME_IOCTL_ADMIN_CMD as _, &mut cmd as *mut AdminCmd) };
     (rc == 0).then_some(buf)
 }
 

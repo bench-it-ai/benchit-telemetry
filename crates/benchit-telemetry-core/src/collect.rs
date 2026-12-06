@@ -356,9 +356,17 @@ impl Collector {
     /// longer than `max_span` seconds (suspend, stalled loop) those fields are left empty
     /// instead of averaging across the gap. The first call has no baseline and returns `snap`.
     pub fn interval_snapshot(&mut self, snap: &Snapshot, max_span: f64) -> Snapshot {
+        let out = self.interval_snapshot_pending(snap, max_span);
+        self.commit_interval();
+        out
+    }
+
+    /// Like [`Collector::interval_snapshot`] but without starting a new interval: call
+    /// [`Collector::commit_interval`] once the row is safely stored, so a failed write does not
+    /// lose the interval's counters.
+    pub fn interval_snapshot_pending(&self, snap: &Snapshot, max_span: f64) -> Snapshot {
         let mut out = snap.clone();
-        let cur = self.prev.clone();
-        if let (Some(base), Some(c)) = (self.interval_base.take(), cur.as_ref()) {
+        if let (Some(base), Some(c)) = (self.interval_base.as_ref(), self.prev.as_ref()) {
             out.cpu.util_pct = None;
             // a point-in-time power reading cannot be recomputed from counters; keep the snapshot's
             if !self.pkg.as_ref().is_some_and(PkgSource::is_instant) {
@@ -374,12 +382,16 @@ impl Collector {
             (out.disk.read_mbs, out.disk.write_mbs, out.disk.busy_pct) = (None, None, None);
             (out.net.rx_mbs, out.net.tx_mbs) = (None, None);
             if c.t > base.t && c.t - base.t <= max_span {
-                self.fill_rates(&mut out, &base, c);
+                self.fill_rates(&mut out, base, c);
             }
             recompute_totals(&mut out);
         }
-        self.interval_base = cur;
         out
+    }
+
+    /// Start a new storage interval at the latest sample's counters.
+    pub fn commit_interval(&mut self) {
+        self.interval_base = self.prev.clone();
     }
 
     /// Take two samples `gap` apart and return the second (so rates are populated).

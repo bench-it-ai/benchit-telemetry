@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+- Fix: `/api/v1/gpus`, `/nvme` and `/npus` returned only the oldest part of a long window on
+  machines with more than one GPU, drive or NPU. The automatic `step` budgeted one row per
+  timestamp, but these tables have one row per device, so the row limit was hit halfway through
+  the window. The step now accounts for the number of devices (and bucket alignment), so the whole
+  window fits in `limit` rows. `truncated` is now exact (it was `true` when exactly `limit` rows
+  came back).
+- Fix: closing a mark by name is a single `UPDATE … RETURNING`, so two clients closing the same
+  mark cannot both be told they closed it.
+- Fix: the NVMe SMART-log ioctl passes its command struct mutably (the kernel writes the result
+  back into it); its 72-byte size is now checked at compile time.
+- Fix: a failed sample insert no longer loses the interval's averages; the interval baseline and
+  the GPU/package power accumulators reset only after a row is stored.
+- Security: panel feeds (`latest.json`, `current.json`, `--panel-json` targets) are written
+  through a randomly named `O_EXCL` 0600 temp file and renamed into place, so a planted file or
+  symlink in a shared directory is never followed. The panel's pid file is written the same way.
+- Security: new databases are created 0600 from the start (and a missing parent directory 0700),
+  instead of being made private after creation. `export_to_dir` creates its file with
+  `create_new` and mode 0600 and never overwrites (`-2`, `-3`, ... on a clash).
+- Lease pids of 0 or above `i32::MAX` no longer count as alive (they would have signaled a process
+  group). The legacy `fast-until` file is honored for at most an hour after it was written.
+- Faster queries: read-only opens remember databases that already passed the schema check, summary
+  p95 uses selection instead of a full sort, per-GPU summary statistics come from one query, and
+  `Store::export_json` streams rows instead of building the whole array in memory.
+- `contrib/install.sh` escapes the data directory before putting it into the unit files.
+- `ForecastHour.ts` is documented as `now + k hours` (it is not clock-aligned).
+- Fixed the `repository` URL in `Cargo.toml`.
+
 - Taskbar indicator on GNOME. `contrib/install.sh` installs the binaries and user units, starts
   them with the graphical session, and installs or enables the AppIndicator extension at user
   level (it prints the dnf/apt command when it cannot). The indicator was running but had no

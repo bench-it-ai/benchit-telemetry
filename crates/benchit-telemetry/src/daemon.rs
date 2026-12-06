@@ -30,18 +30,20 @@ pub struct DaemonConfig {
     pub collector: CollectorConfig,
 }
 
-/// Atomically replace `path` with `data` (written 0600 to a per-process temp file first).
+/// Atomically replace `path` with `data`. The data goes to a fresh, randomly named 0600 temp
+/// file in the same directory (created with `O_EXCL`, so a planted file or symlink is never
+/// followed, even when `--panel-json` points into a shared directory), then is renamed over `path`.
 pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".tmp.{}", std::process::id()));
-    let tmp = PathBuf::from(tmp);
-    {
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-        f.write_all(data)?;
-    }
-    std::fs::rename(&tmp, path)
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    let prefix = format!(".{}.", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+    let mut tmp = tempfile::Builder::new().prefix(&prefix).suffix(".tmp").tempfile_in(dir)?;
+    tmp.write_all(data)?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
 }
 
 /// Create `dir` (and parents) with mode 0700 where it does not exist yet.
@@ -101,7 +103,19 @@ impl GpuAcc {
     }
 
     /// Replace point values in `s` with the interval means, then reset.
+    #[cfg(test)]
     fn apply_and_reset(&mut self, s: &mut Snapshot) {
+        self.apply(s);
+        self.reset();
+    }
+
+    fn reset(&mut self) {
+        self.pkg = (0.0, 0);
+        self.by_idx.clear();
+    }
+
+    /// Replace point values in `s` with the interval means (the accumulator is kept).
+    fn apply(&self, s: &mut Snapshot) {
         for g in &mut s.gpus {
             if let Some(e) = self.by_idx.get(&g.idx) {
                 let mean = |(sum, n): (f64, u32)| (n > 0).then(|| ((sum / f64::from(n)) * 10.0).round() / 10.0);
@@ -116,9 +130,7 @@ impl GpuAcc {
         if pkg_is_point_sample(s) && s.cpu.pkg_w.is_some() && self.pkg.1 > 0 {
             s.cpu.pkg_w = Some(((self.pkg.0 / f64::from(self.pkg.1)) * 10.0).round() / 10.0);
         }
-        self.pkg = (0.0, 0);
         recompute_totals(s);
-        self.by_idx.clear();
     }
 }
 
@@ -175,10 +187,14 @@ fn collect_loop(
             if !first && due {
                 // rates, GPU power and energy inputs are averaged over the whole interval
                 let span = last_store.map_or(interval, |t| t.elapsed().as_secs_f64());
-                let mut stored = collector.interval_snapshot(&snap, (span * 3.0).max(30.0));
-                acc.apply_and_reset(&mut stored);
+                let mut stored = collector.interval_snapshot_pending(&snap, (span * 3.0).max(30.0));
+                acc.apply(&mut stored);
                 match s.insert(&stored) {
                     Ok(()) => {
+                        // only a stored row closes the interval; after a failed insert the next
+                        // attempt still averages over everything since the last stored row
+                        collector.commit_interval();
+                        acc.reset();
                         rows += 1;
                         last_store = Some(Instant::now());
                         last_store_ts = stored.ts;
@@ -186,7 +202,7 @@ fn collect_loop(
                     Err(e) => eprintln!("store insert failed: {e:#}"),
                 }
             } else if first {
-                let _ = collector.interval_snapshot(&snap, 1.0); // establish the interval baseline
+                collector.commit_interval(); // establish the interval baseline
             }
             if last_prune.is_none_or(|t| t.elapsed() >= Duration::from_secs(3600)) {
                 match s.prune(cfg.retain_days, timefmt::now()) {
@@ -435,5 +451,40 @@ mod tests {
         }
         assert!(dir.join(paths::CURRENT_FILE).exists());
         assert!(dir.join(paths::PANEL_FILE).exists());
+    }
+
+    #[test]
+    fn write_atomic_replaces_a_symlink_instead_of_following_it() {
+        let d = tempfile::tempdir().unwrap();
+        let victim = d.path().join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        let target = d.path().join("feed.json");
+        std::os::unix::fs::symlink(&victim, &target).unwrap();
+        write_atomic(&target, b"{}").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        assert!(!std::fs::symlink_metadata(&target).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"{}");
+    }
+
+    #[test]
+    fn accumulator_survives_until_reset() {
+        let mk = |p: f64| Snapshot {
+            gpus: vec![Gpu { idx: 0, power_w: Some(p), util_pct: Some(p), ..Default::default() }],
+            ..Default::default()
+        };
+        let mut acc = GpuAcc::default();
+        acc.add(&mk(10.0));
+        acc.add(&mk(30.0));
+        let mut first_try = mk(30.0);
+        acc.apply(&mut first_try); // the insert fails: no reset
+        acc.add(&mk(50.0));
+        let mut retry = mk(50.0);
+        acc.apply(&mut retry);
+        assert_eq!(retry.gpus[0].power_w, Some(30.0), "mean over all three ticks");
+        acc.reset();
+        acc.add(&mk(5.0));
+        let mut next = mk(5.0);
+        acc.apply(&mut next);
+        assert_eq!(next.gpus[0].power_w, Some(5.0));
     }
 }
