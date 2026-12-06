@@ -27,7 +27,7 @@ use clap::Parser;
 use eframe::egui::{self, Pos2, Rect, Vec2, ViewportCommand};
 use layout::{Measure, W};
 use model::{local_clock, Config, Hist, Model};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -101,6 +101,31 @@ fn pid_file() -> PathBuf {
         // SAFETY: getuid has no preconditions.
         None => std::env::temp_dir().join(format!("benchit-panel-{}.pid", unsafe { libc::getuid() })),
     }
+}
+
+/// Write `pid` to `path` through a fresh 0600 temp file (`O_EXCL`, so a planted file or symlink
+/// is never followed, which matters for the `/tmp` fallback) renamed over `path`.
+fn write_pid_file(path: &Path, pid: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{pid}.tmp"));
+    let tmp = PathBuf::from(tmp);
+    let open = || std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp);
+    let mut f = match open() {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // a leftover from a crashed panel with the same pid (or a planted link): remove the
+            // entry itself, never what it points to, and try once more
+            std::fs::remove_file(&tmp)?;
+            open()?
+        }
+        r => r?,
+    };
+    let res = f.write_all(format!("{pid}\n").as_bytes()).and_then(|()| std::fs::rename(&tmp, path));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 /// `--show` / `--hide`: signal the panel named in the pid file (only if that pid is
@@ -794,7 +819,9 @@ fn main() -> Result<()> {
             libc::signal(libc::SIGUSR1, on_signal as *const () as libc::sighandler_t);
             libc::signal(libc::SIGUSR2, on_signal as *const () as libc::sighandler_t);
         }
-        let _ = std::fs::write(pid_file(), format!("{}\n", std::process::id()));
+        if let Err(e) = write_pid_file(&pid_file(), std::process::id()) {
+            eprintln!("benchit-panel: could not write the pid file: {e}");
+        }
     }
     panel.refresh();
     let want_tray = panel.snapshot.is_none() && !args.no_tray;
@@ -842,6 +869,20 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pid_file_is_written_without_following_a_planted_link() {
+        let d = tempfile::tempdir().unwrap();
+        let victim = d.path().join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        let pf = d.path().join("benchit-panel.pid");
+        std::os::unix::fs::symlink(&victim, d.path().join("benchit-panel.pid.42.tmp")).unwrap();
+        std::os::unix::fs::symlink(&victim, &pf).unwrap();
+        super::write_pid_file(&pf, 42).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        assert_eq!(std::fs::read_to_string(&pf).unwrap(), "42\n");
+        assert!(!std::fs::symlink_metadata(&pf).unwrap().file_type().is_symlink());
+    }
+
     use super::*;
     use benchit_telemetry_core::model::Snapshot;
 

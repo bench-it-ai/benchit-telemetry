@@ -319,6 +319,24 @@ pub const NVME_FIELDS: &[&str] = &["composite_c"];
 /// Numeric `npu_samples` columns.
 pub const NPU_FIELDS: &[&str] = &["busy_pct", "mhz", "max_mhz", "power_w", "mem_used_mb"];
 
+/// Per-device tables, for [`Store::device_count`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceTable {
+    Gpu,
+    Nvme,
+    Npu,
+}
+
+impl DeviceTable {
+    fn table(self) -> &'static str {
+        match self {
+            DeviceTable::Gpu => "gpu_samples",
+            DeviceTable::Nvme => "nvme_samples",
+            DeviceTable::Npu => "npu_samples",
+        }
+    }
+}
+
 /// A bare read-write SQLite connection (test helper; bypasses schema checks).
 #[doc(hidden)]
 pub fn raw_connection(path: &Path) -> Result<Connection> {
@@ -429,10 +447,13 @@ fn stats(field: &str, mut v: Vec<f64>) -> Option<Stats> {
     if v.is_empty() {
         return None;
     }
-    v.sort_by(|a, b| a.total_cmp(b));
     let n = v.len();
+    let (min, max) = v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+    let avg = v.iter().sum::<f64>() / n as f64;
+    // p95 by selection (linear time) instead of sorting the whole window
     let idx = ((0.95 * (n - 1) as f64).round() as usize).min(n - 1);
-    Some(Stats { field: field.into(), n, min: v[0], avg: v.iter().sum::<f64>() / n as f64, p95: v[idx], max: v[n - 1] })
+    let p95 = *v.select_nth_unstable_by(idx, |a, b| a.total_cmp(b)).1;
+    Some(Stats { field: field.into(), n, min, avg, p95, max })
 }
 
 fn row_to_map(row: &rusqlite::Row, cols: &[String]) -> rusqlite::Result<Map<String, Value>> {
@@ -458,10 +479,27 @@ impl Store {
     /// `user_version` says, so routine opens (marks, the API) take no write lock for DDL.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            use std::os::unix::fs::DirBuilderExt;
+            if !dir.exists() {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(dir)
+                    .with_context(|| format!("creating {}", dir.display()))?;
+            }
         }
         let new = !path.exists();
+        if new {
+            // create the file 0600 up front (SQLite gives -wal/-shm the same mode), so the history
+            // is never readable by others, not even between creation and the chmod below
+            use std::os::unix::fs::OpenOptionsExt;
+            match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+            }
+        }
         let conn = Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         if new {
@@ -503,11 +541,27 @@ impl Store {
         if version > SCHEMA_VERSION {
             bail!("database schema v{version} was written by a newer benchit-telemetry (this build understands up to v{SCHEMA_VERSION})");
         }
-        if version < SCHEMA_VERSION || !schema_is_current(&conn)? {
+        // The full schema check is a dozen queries; the API opens a connection per request, so
+        // remember files that passed, by device, inode and birth time: a deleted file's inode can
+        // be reused by a new (possibly incomplete) file, but the new file has a new birth time.
+        // Without a birth time (filesystems that don't record one) nothing is cached.
+        static CURRENT: std::sync::Mutex<Vec<(u64, u64, std::time::SystemTime)>> = std::sync::Mutex::new(Vec::new());
+        let id = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&path).ok().and_then(|m| Some((m.dev(), m.ino(), m.created().ok()?)))
+        };
+        let known = id.is_some_and(|id| CURRENT.lock().is_ok_and(|c| c.contains(&id)));
+        if version < SCHEMA_VERSION || !(known || schema_is_current(&conn)?) {
             return Err(Unavailable(
                 "database schema is older than this build or incomplete; start the daemon (or any writing command) once to migrate it".into(),
             )
             .into());
+        }
+        if let (false, Some(id), Ok(mut c)) = (known, id, CURRENT.lock()) {
+            if c.len() >= 64 {
+                c.clear();
+            }
+            c.push(id);
         }
         Ok(Self { conn, path })
     }
@@ -779,6 +833,19 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// Number of distinct devices (`idx`) with rows in `from..=to` (only `idx` when given).
+    pub fn device_count(&self, table: DeviceTable, from: i64, to: i64, idx: Option<u32>) -> Result<usize> {
+        let n: i64 = self.conn.query_row(
+            &format!(
+                "SELECT count(DISTINCT idx) FROM {} WHERE ts BETWEEN ?1 AND ?2 AND (?3 IS NULL OR idx = ?3)",
+                table.table()
+            ),
+            params![from, to, idx],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(n).unwrap_or(0))
+    }
+
     /// Rows from `gpu_samples`, optionally for one GPU and bucketed like [`Store::history`].
     pub fn gpu_history(
         &self,
@@ -945,29 +1012,33 @@ impl Store {
         let (plat_energy, _) = integrate(&plat, max_gap);
         let energy_est_wh = energy;
         let platform_energy_est_wh = plat_energy;
-        let mut gpus = Vec::new();
-        let idxs: Vec<u32> = {
-            let mut q =
-                self.conn.prepare("SELECT DISTINCT idx FROM gpu_samples WHERE ts BETWEEN ?1 AND ?2 ORDER BY idx")?;
-            let v = q.query_map(params![from, to], |r| r.get(0))?.collect::<rusqlite::Result<Vec<u32>>>()?;
-            v
-        };
-        for idx in idxs {
+        // per-GPU statistics from one pass over the window (rows arrive grouped by GPU)
+        let mut gpus: Vec<(u32, Vec<Stats>)> = Vec::new();
+        {
             let mut q = self.conn.prepare(&format!(
-                "SELECT {} FROM gpu_samples WHERE idx=?1 AND ts BETWEEN ?2 AND ?3",
+                "SELECT idx, {} FROM gpu_samples WHERE ts BETWEEN ?1 AND ?2 ORDER BY idx",
                 GPU_FIELDS.join(", ")
             ))?;
-            let mut cols: Vec<Vec<f64>> = vec![Vec::new(); GPU_FIELDS.len()];
-            let mut rows = q.query(params![idx, from, to])?;
+            let mut rows = q.query(params![from, to])?;
+            let mut cur: Option<(u32, Vec<Vec<f64>>)> = None;
+            let finish = |(idx, cols): (u32, Vec<Vec<f64>>)| {
+                let st: Vec<Stats> =
+                    cols.into_iter().enumerate().filter_map(|(i, c)| stats(GPU_FIELDS[i], c)).collect();
+                (idx, st)
+            };
             while let Some(r) = rows.next()? {
+                let idx: u32 = r.get(0)?;
+                if cur.as_ref().is_some_and(|(i, _)| *i != idx) {
+                    gpus.extend(cur.take().map(finish));
+                }
+                let (_, cols) = cur.get_or_insert_with(|| (idx, vec![Vec::new(); GPU_FIELDS.len()]));
                 for (i, col) in cols.iter_mut().enumerate() {
-                    if let Some(v) = r.get::<_, Option<f64>>(i)? {
+                    if let Some(v) = r.get::<_, Option<f64>>(i + 1)? {
                         col.push(v);
                     }
                 }
             }
-            let st: Vec<Stats> = cols.into_iter().enumerate().filter_map(|(i, c)| stats(GPU_FIELDS[i], c)).collect();
-            gpus.push((idx, st));
+            gpus.extend(cur.take().map(finish));
         }
         Ok(Summary {
             from,
@@ -992,18 +1063,17 @@ impl Store {
 
     /// Close the newest open mark named `name` (on `host` when given); returns its id if one was open.
     pub fn mark_end(&self, host: Option<&str>, name: &str, t: f64, exit_code: Option<i32>) -> Result<Option<i64>> {
+        // One statement, so two callers closing the same name cannot both be told they closed it.
         let id: Option<i64> = self
             .conn
             .query_row(
-                "SELECT max(id) FROM marks WHERE name=?1 AND t_end IS NULL AND (?2 IS NULL OR host=?2)",
-                params![name, host],
+                "UPDATE marks SET t_end=?3, exit_code=?4, note=NULL \
+                 WHERE id = (SELECT max(id) FROM marks WHERE name=?1 AND t_end IS NULL AND (?2 IS NULL OR host=?2)) \
+                 AND t_end IS NULL RETURNING id",
+                params![name, host, t, exit_code],
                 |r| r.get(0),
             )
-            .optional()?
-            .flatten();
-        if let Some(id) = id {
-            self.mark_end_id(id, t, exit_code, None)?;
-        }
+            .optional()?;
         Ok(id)
     }
 
@@ -1085,7 +1155,9 @@ impl Store {
         let mut st = self.conn.prepare("SELECT * FROM samples_wide WHERE ts BETWEEN ?1 AND ?2 ORDER BY ts")?;
         let cols: Vec<String> = st.column_names().map(|s| s.to_string()).collect();
         let mut rows = st.query(params![from, to])?;
-        let mut arr = Vec::new();
+        // streamed row by row: a long window must not be held in memory as one JSON value
+        let mut n = 0usize;
+        write!(out, "[")?;
         while let Some(r) = rows.next()? {
             let mut obj = Map::new();
             for (i, name) in cols.iter().enumerate() {
@@ -1098,11 +1170,11 @@ impl Store {
                 };
                 obj.insert(name.clone(), v);
             }
-            arr.push(Value::Object(obj));
+            write!(out, "{}\n  ", if n == 0 { "" } else { "," })?;
+            serde_json::to_writer(&mut *out, &Value::Object(obj))?;
+            n += 1;
         }
-        let n = arr.len();
-        serde_json::to_writer_pretty(&mut *out, &arr)?;
-        writeln!(out)?;
+        writeln!(out, "{}]", if n == 0 { "" } else { "\n" })?;
         Ok(n)
     }
 }
@@ -1119,16 +1191,35 @@ pub fn export_to_dir(
     kind: crate::prefs::ExportKind,
     now: i64,
 ) -> Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let dir = data_dir.join(crate::paths::EXPORTS_DIR);
-    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-    let path = dir.join(format!("telemetry-{tag}-{}.{}", crate::timefmt::compact_utc(now), kind.ext()));
-    let mut f = std::io::BufWriter::new(std::fs::File::create(&path)?);
-    restrict_file(&path);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .with_context(|| format!("create {}", dir.display()))?;
+    let stem = format!("telemetry-{tag}-{}", crate::timefmt::compact_utc(now));
+    // created 0600 and never through an existing file or symlink; `-2`, `-3`, ... on a clash
+    let mut created = None;
+    for i in 1..100 {
+        let name = if i == 1 { format!("{stem}.{}", kind.ext()) } else { format!("{stem}-{i}.{}", kind.ext()) };
+        let p = dir.join(name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&p) {
+            Ok(f) => {
+                created = Some((p, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("create {}", p.display())),
+        }
+    }
+    let (path, file) = created.with_context(|| format!("too many exports named {stem} in {}", dir.display()))?;
+    let mut f = std::io::BufWriter::new(file);
     match kind {
         crate::prefs::ExportKind::Csv => store.export_csv(from, to, &mut f)?,
         crate::prefs::ExportKind::Json => store.export_json(from, to, &mut f)?,
     };
-    f.flush().ok();
+    f.flush().with_context(|| format!("writing {}", path.display()))?;
     Ok(path)
 }
 
@@ -1764,5 +1855,73 @@ mod tests {
         assert_eq!(path.extension().unwrap(), "json");
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v.as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn closing_a_mark_by_name_succeeds_only_once() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(d.path().join("m.db")).unwrap();
+        let id = s.mark_start("h", "race", 100.0, None).unwrap();
+        // two connections, as two clients would have
+        let other = Store::open(d.path().join("m.db")).unwrap();
+        assert_eq!(s.mark_end(Some("h"), "race", 200.0, Some(0)).unwrap(), Some(id));
+        assert_eq!(other.mark_end(Some("h"), "race", 300.0, Some(1)).unwrap(), None, "already closed");
+        let m = s.mark_by_id(id).unwrap().unwrap();
+        assert_eq!((m.t_end, m.exit_code), (Some(200.0), Some(0)), "the first close stands");
+    }
+
+    #[test]
+    fn device_count_counts_distinct_devices() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = Store::open(d.path().join("m.db")).unwrap();
+        let mut a = snap(1_000_000, 5.0);
+        a.gpus.push(Gpu { idx: 1, name: "GPU B".into(), ..Default::default() });
+        s.insert(&a).unwrap();
+        s.insert(&snap(1_000_010, 5.0)).unwrap();
+        assert_eq!(s.device_count(DeviceTable::Gpu, 0, 2_000_000, None).unwrap(), 2);
+        assert_eq!(s.device_count(DeviceTable::Gpu, 0, 2_000_000, Some(1)).unwrap(), 1);
+        assert_eq!(s.device_count(DeviceTable::Gpu, 1_000_005, 2_000_000, None).unwrap(), 1);
+        assert_eq!(s.device_count(DeviceTable::Nvme, 0, 2_000_000, None).unwrap(), 0);
+    }
+
+    #[test]
+    fn new_database_is_private_from_the_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("sub/dir/m.db");
+        drop(Store::open(&p).unwrap());
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(d.path().join("sub/dir")).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn json_export_streams_valid_json_for_zero_and_many_rows() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = Store::open(d.path().join("m.db")).unwrap();
+        let mut buf = Vec::new();
+        assert_eq!(s.export_json(0, 2_000_000, &mut buf).unwrap(), 0);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&buf).unwrap(), serde_json::json!([]));
+        for i in 0..3 {
+            s.insert(&snap(1_000_000 + i * 10, 5.0)).unwrap();
+        }
+        buf.clear();
+        assert_eq!(s.export_json(0, 2_000_000, &mut buf).unwrap(), 3);
+        let v: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(v.as_array().unwrap().len(), 3);
+        assert_eq!(v[2]["ts"], 1_000_020);
+    }
+
+    #[test]
+    fn export_to_dir_never_overwrites_or_follows_links() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(d.path().join("m.db")).unwrap();
+        let exports = d.path().join(crate::paths::EXPORTS_DIR);
+        std::fs::create_dir_all(&exports).unwrap();
+        let victim = d.path().join("victim.txt");
+        std::fs::write(&victim, "keep").unwrap();
+        std::os::unix::fs::symlink(&victim, exports.join("telemetry-1h-19700101T000000Z.csv")).unwrap();
+        let p = export_to_dir(&s, d.path(), 0, 1, "1h", crate::prefs::ExportKind::Csv, 0).unwrap();
+        assert_eq!(p.file_name().unwrap(), "telemetry-1h-19700101T000000Z-2.csv");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
     }
 }

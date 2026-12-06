@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 
 /// How long one lease lasts without a refresh.
 pub const LEASE_SECS: f64 = 30.0;
+/// Longest the legacy single `fast-until` file is honored after it was last written.
+pub const LEGACY_MAX_SECS: f64 = 3600.0;
 
 fn lease_path(dir: &Path, pid: u32) -> PathBuf {
     paths::lease_dir(dir).join(pid.to_string())
@@ -31,18 +33,37 @@ pub fn remove(dir: &Path, pid: u32) {
 }
 
 fn pid_alive(pid: u32) -> bool {
+    // 0 and anything above i32::MAX would turn into kill(0, ..) (our process group) or a
+    // negative pid (a process group, or -1 = every process), which "succeeds"
+    let Ok(pid) = i32::try_from(pid) else { return false };
+    if pid <= 0 {
+        return false;
+    }
     // SAFETY: signal 0 only checks that the process exists and can be signaled.
-    let r = unsafe { libc::kill(pid as i32, 0) };
+    let r = unsafe { libc::kill(pid, 0) };
     r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 /// True if any live, unexpired lease (or the legacy `fast-until` file) is in force at `now`.
 /// Expired and orphaned leases are removed as a side effect.
 pub fn fast_active(dir: &Path, now: f64) -> bool {
-    let mut active = std::fs::read_to_string(dir.join(paths::FAST_FILE))
-        .ok()
-        .and_then(|s| s.trim().parse::<f64>().ok())
-        .is_some_and(|t| t > now);
+    // The legacy file has no owner to refresh it, so honor it for at most LEGACY_MAX_SECS after
+    // it was last written: a stale far-future value must not keep fast mode on for days.
+    let legacy = dir.join(paths::FAST_FILE);
+    let mut active = false;
+    if let Ok(s) = std::fs::read_to_string(&legacy) {
+        let written = std::fs::metadata(&legacy)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(now, |d| d.as_secs_f64());
+        match s.trim().parse::<f64>() {
+            Ok(t) if t.min(written + LEGACY_MAX_SECS) > now => active = true,
+            _ => {
+                let _ = std::fs::remove_file(&legacy);
+            }
+        }
+    }
     if let Ok(rd) = std::fs::read_dir(paths::lease_dir(dir)) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
@@ -98,5 +119,27 @@ mod tests {
         std::fs::write(d.path().join(paths::FAST_FILE), "500").unwrap();
         assert!(fast_active(d.path(), 100.0));
         assert!(!fast_active(d.path(), 600.0));
+    }
+
+    #[test]
+    fn pids_that_would_signal_a_group_are_not_alive() {
+        assert!(!pid_alive(0), "kill(0, 0) is our own process group");
+        assert!(!pid_alive(u32::MAX), "would be kill(-1, 0)");
+        assert!(!pid_alive(i32::MAX as u32 + 1));
+        assert!(pid_alive(std::process::id()));
+        let d = tempfile::tempdir().unwrap();
+        write(d.path(), u32::MAX, 1e12).unwrap();
+        assert!(!fast_active(d.path(), 100.0));
+    }
+
+    #[test]
+    fn stale_legacy_file_is_capped_and_removed() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join(paths::FAST_FILE);
+        std::fs::write(&f, "1e12").unwrap(); // far future
+        let now = benchit_telemetry_core::timefmt::now_f64();
+        assert!(fast_active(d.path(), now), "fresh file is honored");
+        assert!(!fast_active(d.path(), now + LEGACY_MAX_SECS + 10.0), "but not past the cap");
+        assert!(!f.exists(), "and is removed once it no longer counts");
     }
 }

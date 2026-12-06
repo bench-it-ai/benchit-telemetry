@@ -4,7 +4,7 @@ Telemetry for benchmarking on Linux GPU workstations. A logger daemon keeps a 30
 history and serves an HTTP JSON API. A CLI covers summaries, exports and benchmark windows, and
 panel feeds drive desktop widgets (conky and the native panel).
 
-Status: **0.0.1**. The API and CLI may still change in 0.x. See `CHANGELOG.md`.
+Status: **0.0.2**. The API and CLI may still change in 0.x. See `CHANGELOG.md`.
 
 ## What it records
 

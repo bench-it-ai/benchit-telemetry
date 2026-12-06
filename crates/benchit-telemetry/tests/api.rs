@@ -459,3 +459,38 @@ async fn energy_endpoint_reports_windows_forecast_and_cost() {
     assert_eq!(v2["cost_per_kwh"].as_f64(), Some(1.5));
     assert!((v2["windows"][0]["cost"].as_f64().unwrap() - kwh * 1.5).abs() < 1e-12);
 }
+
+#[tokio::test]
+async fn multi_gpu_auto_step_covers_the_whole_window() {
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("metrics.db");
+    let mut s = Store::open(&db).unwrap();
+    s.set_meta("sample_interval_s", "10").unwrap();
+    let now = benchit_telemetry_core::timefmt::now();
+    for i in 0..400 {
+        let mut sn = snap(now - 4000 + i * 10);
+        sn.gpus.push(Gpu { idx: 1, name: "GPU B".into(), power_w: Some(50.0), ..Default::default() });
+        s.insert(&sn).unwrap();
+    }
+    let st = AppState::new(db, "test".into(), Arc::new(RwLock::new(None)), Arc::new(RwLock::new(None)));
+    let app = router(st);
+    let (c, v) = call(app.clone(), get(&format!("/api/v1/gpus?from={}&to={now}&limit=100", now - 4000))).await;
+    assert_eq!(c, StatusCode::OK);
+    assert_eq!(v["truncated"], false, "{v}");
+    let rows = v["rows"].as_array().unwrap();
+    assert!(rows.len() <= 100);
+    let last = rows.last().unwrap()["ts"].as_i64().unwrap();
+    assert!(now - last < 2 * v["step"].as_i64().unwrap(), "newest bucket present: {last} vs {now}");
+    // both GPUs appear in the newest bucket
+    assert_eq!(rows.iter().filter(|r| r["ts"].as_i64() == Some(last)).count(), 2);
+}
+
+#[tokio::test]
+async fn truncated_is_exact() {
+    let (_d, st) = setup(); // 6 rows
+    let app = router(st);
+    let (_, v) = call(app.clone(), get("/api/v1/history?from=-5m&limit=6&step=1")).await;
+    assert_eq!((v["count"].as_u64(), v["truncated"].as_bool()), (Some(6), Some(false)), "{v}");
+    let (_, v) = call(app, get("/api/v1/history?from=-5m&limit=5&step=1")).await;
+    assert_eq!((v["count"].as_u64(), v["truncated"].as_bool()), (Some(5), Some(true)), "{v}");
+}

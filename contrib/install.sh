@@ -74,8 +74,11 @@ done
 render() { # unit file -> stdout, with the data directory set
   local f="$1"
   if [ "$DATA_DIR" = "$DEFAULT_DIR" ]; then cat "$f"; return; fi
-  sed "s|^Environment=BENCHIT_TELEMETRY_DIR=.*|Environment=BENCHIT_TELEMETRY_DIR=$DATA_DIR|" "$f" |
-    if grep -q '^ProtectSystem=' "$f"; then sed "/^Environment=BENCHIT_TELEMETRY_DIR=/a ReadWritePaths=$DATA_DIR"; else cat; fi
+  # escape the path for use in a sed replacement (backslash, the | delimiter and &)
+  local esc
+  esc="$(printf '%s' "$DATA_DIR" | sed -e 's/[\\|&]/\\&/g')"
+  sed "s|^Environment=BENCHIT_TELEMETRY_DIR=.*|Environment=BENCHIT_TELEMETRY_DIR=$esc|" "$f" |
+    if grep -q '^ProtectSystem=' "$f"; then sed "/^Environment=BENCHIT_TELEMETRY_DIR=/a ReadWritePaths=$esc"; else cat; fi
 }
 put_unit() { # name, replace-if-present
   local name="$1" replace="$2" dst="$UNITS/$1" tmp

@@ -3,11 +3,11 @@ resolver = "2"
 members = ["crates/benchit-telemetry-core", "crates/benchit-telemetry", "crates/benchit-telemetry-panel"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.0.2"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/bench-it-ai/benchit-telemetry-"
+repository = "https://github.com/bench-it-ai/benchit-telemetry"
 authors = ["BenchIt contributors"]
 keywords = ["telemetry", "benchmark", "gpu", "monitoring", "nvidia"]
 categories = ["command-line-utilities", "development-tools::profiling"]
