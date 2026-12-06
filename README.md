@@ -1,13 +1,110 @@
-# benchit-telemetry
+```
+ ██████╗ ███████╗███╗   ██╗ ██████╗██╗  ██╗██╗████████╗
+ ██╔══██╗██╔════╝████╗  ██║██╔════╝██║  ██║██║╚══██╔══╝
+ ██████╔╝█████╗  ██╔██╗ ██║██║     ███████║██║   ██║
+ ██╔══██╗██╔══╝  ██║╚██╗██║██║     ██╔══██║██║   ██║
+ ██████╔╝███████╗██║ ╚████║╚██████╗██║  ██║██║   ██║
+ ╚═════╝ ╚══════╝╚═╝  ╚═══╝ ╚═════╝╚═╝  ╚═╝╚═╝   ╚═╝   telemetry
+      >> a flight recorder for your benchmark box <<
+```
 
-Workstation telemetry for benchmarking on Linux GPU boxes: a logger daemon that keeps a
-rolling **30-day SQLite history**, an **HTTP JSON API**, a **CLI** for summaries, exports and
-benchmark windows, and **panel feeds** for desktop widgets (conky, the native desktop panel).
+[![ci](https://github.com/bench-it-ai/benchit-telemetry/actions/workflows/ci.yml/badge.svg)](https://github.com/bench-it-ai/benchit-telemetry/actions)
+![version](https://img.shields.io/badge/version-0.0.1-informational)
+![rust](https://img.shields.io/badge/rust-1.89%2B-orange?logo=rust)
+![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
+![platform](https://img.shields.io/badge/platform-linux-black?logo=linux)
 
-> Status: **0.0.1** (first public release). An independent review of the pre-release tree is
+You ran the benchmark and got a number. **Was the GPU throttling? Did the CPU hit Tctl max? Was swap
+thrashing? Was another process eating the box?** You don't know, because nothing was recording.
+
+**`benchit-telemetry` is always recording.** A tiny Rust daemon samples CPU, GPU, memory, disk,
+network, fans, battery and power every 2 seconds. It keeps 30 days of history in SQLite. When you
+bracket a run, it tells you exactly what the machine was doing: min/avg/p95/max per metric, an
+energy estimate, and every GPU's clocks, power and throttle reasons.
+
+```console
+$ benchit-telemetry run llama-bench -- ./llama-bench -m model.gguf
+```
+
+That one line gives you fast sampling for the duration, a named mark in the database, and a full
+hardware summary when the command exits. Ctrl-C included.
+
+---
+
+## > ./screenshot --panel
+
+| live panel | compact | right-click menu |
+| --- | --- | --- |
+| ![benchit-panel](docs/panel.png) | ![compact](docs/panel-compact.png) | ![menu](docs/panel-menu.png) |
+
+<sub>↑ real `benchit-panel --snapshot` captures from a Ryzen AI 9 HX 470 laptop. An always-on-top
+HUD with a T+ mission clock and a NOMINAL / warning annunciator. It renders with Mesa software GL, so
+it never touches the GPU you're benchmarking.</sub>
+
+```console
+$ benchit-telemetry panel --width 44
+LOCALHOST  up 0d 01:20
+NOMINAL
+CPU  Ryzen AI 9 HX 470 w/ Radeon 890M
+  83°C  80%  2062 MHz  -- W
+MEM  75% used  21/29 GB  swap 7.8 GB
+DISK / 44/75 GB (58%)
+IO   R 98.9 W 0.25 MB/s
+NET  RX 0.01 TX 0.01 MB/s
+PWR  -- W total (gpus only)
+```
+
+## > cat FEATURES
+
+```
+[+] ALWAYS-ON LOGGER ..... 2 s ticks, 10 s interval-averaged rows, 30-day rolling SQLite (WAL).
+[+] RUN BRACKETING ....... `run NAME -- CMD` = fast sampling + mark + summary. signals forwarded,
+                           exit codes preserved, mark always closed.
+[+] SUMMARIES ............ min / avg / p95 / max for every metric, per GPU, per mark or window.
+[+] ENERGY ESTIMATE ...... trapezoid-integrated Wh (GPU board + CPU package via RAPL). gaps are
+                           skipped, never interpolated. coverage reported.
+[+] NVIDIA DEEP DIVE ..... NVML (falls back to nvidia-smi): temp, power + limit, util, VRAM,
+                           SM / mem clocks, fan, P-state, clock-event (throttle) reasons.
+[+] DOESN'T WAKE THE dGPU  a runtime-suspended GPU is reported as D3 and never queried, so the
+                           logger doesn't skew your idle power numbers.
+[+] LOCAL HTTP API ....... /api/v1 JSON: current, history, gpus, summary, marks. DNS-rebinding
+                           safe (Host / Origin checks), read-only mode, bounded queries.
+[+] DESKTOP HUD .......... native egui panel + taskbar indicator (CPU 62° GPU 55°), exports to
+                           CSV / JSON / PDF reports. conky feed for the purists.
+[+] SQL IS THE UI ........ it's just SQLite. `samples`, `gpu_samples`, `marks`, `samples_wide`.
+[+] NO ROOT .............. runs as you under systemd --user. files 0600, dir 0700.
+```
+
+## > quickstart
+
+```console
+$ git clone https://github.com/bench-it-ai/benchit-telemetry && cd benchit-telemetry
+$ cargo install --path crates/benchit-telemetry
+$ install -Dm644 contrib/systemd/benchit-telemetry.service ~/.config/systemd/user/
+$ systemctl --user daemon-reload && systemctl --user enable --now benchit-telemetry
+
+$ benchit-telemetry status                       # is it recording?
+$ benchit-telemetry summary --since 30m          # what did the box do in the last 30 min?
+$ benchit-telemetry run my-test -- ./my-test     # bracket a run
+$ benchit-telemetry summary --mark my-test --json | jq .
+$ curl -s 'http://127.0.0.1:9184/api/v1/current' | jq .cpu    # with daemon --listen
+```
+
+Ask the database directly:
+
+```console
+$ sqlite3 ~/.local/state/benchit-telemetry/metrics.db \
+  "SELECT name, t_end - t_start AS secs, exit_code FROM marks ORDER BY id DESC LIMIT 5"
+```
+
+> Status: **0.0.1**, the first public release. An independent review of the pre-release tree is
 > reflected in `CHANGELOG.md`. APIs and the CLI may still change in 0.x.
 
-## What it records
+## > man benchit-telemetry
+
+The full reference follows. Every flag, file, endpoint and column is documented here.
+
+### What it records
 
 | Area | Source | Metrics |
 |---|---|---|
@@ -19,10 +116,10 @@ benchmark windows, and **panel feeds** for desktop widgets (conky, the native de
 | NVIDIA GPUs | NVML (default feature `nvml`), falling back to `nvidia-smi --query-gpu` | temp, board power and limit, util, VRAM, SM/memory clocks, fan, P-state, clock-event (throttle) reasons |
 | Other | hwmon, power_supply, `/proc` | fan RPMs, battery %, battery W, AC state, largest process, uptime, warning flags |
 
-## Install
+### Install
 
 ```sh
-cargo install --git https://github.com/bench-it-ai/benchit-telemetry- benchit-telemetry
+cargo install --git https://github.com/bench-it-ai/benchit-telemetry benchit-telemetry
 # or from a checkout
 cargo build --release && install -Dm755 target/release/benchit-telemetry ~/.local/bin/benchit-telemetry
 
@@ -41,7 +138,7 @@ and CLI; the native panel needs 1.95.
 benchmarking power is not distorted by the logger waking it; it is reported with `pstate = "D3"`
 and no readings.
 
-### CPU package power
+#### CPU package power
 
 No root is needed to run the logger, but RAPL energy counters (`energy_uj`) are root-only
 (`0400`) on Linux 5.10 and later (CVE-2020-8694), so `pkg_w`/`cpu_pkg_w` stay empty (`n/a` in the
@@ -71,7 +168,7 @@ sudo systemd-tmpfiles --create /etc/tmpfiles.d/benchit-rapl.conf
 
 The logger re-checks RAPL every 10 minutes, so no restart is needed after either change.
 
-## Files
+### Files
 
 Data directory (created `0700`; files `0600`), first match wins:
 
@@ -95,7 +192,7 @@ Storage rows are **interval averages**: CPU %, package/platform watts, fault rat
 network throughput are averaged over the whole `--interval`, and GPU power and utilisation over
 the ticks within it (not just the last tick). In fast mode (a `run` is active) rows are per tick.
 
-## CLI
+### CLI
 
 ```text
 benchit-telemetry daemon [--tick 2] [--interval 10] [--retain-days 30] [--listen 127.0.0.1:9184]
@@ -143,7 +240,7 @@ benchit-telemetry mark start my-test; ./my-test; benchit-telemetry mark end my-t
 benchit-telemetry summary --mark my-test
 ```
 
-## HTTP API
+### HTTP API
 
 Started with `daemon --listen ADDR` (`daemon` starts no API without `--listen`; `serve` always
 does, on `127.0.0.1:9184` unless told otherwise).
@@ -184,7 +281,7 @@ trapezoid rule, and skips any gap longer than three sample intervals (daemon sto
 suspended) instead of interpolating across it; `coverage_s` is the time actually integrated.
 `platform_energy_est_wh` does the same for whole-platform `platform_w` where RAPL `psys` exists.
 
-## Database schema (v2)
+### Database schema (v2)
 
 `samples` — one row per stored sample, primary key `(host, ts)`:
 
@@ -226,7 +323,7 @@ FROM marks m JOIN gpu_samples g ON g.ts BETWEEN m.t_start AND m.t_end
 WHERE m.name = 'llama-bench' GROUP BY g.idx;
 ```
 
-## Desktop panels
+### Desktop panels
 
 * **conky**: `contrib/conky/benchit.conkyrc` runs `benchit-telemetry panel --width 44`; text
   lines are ellipsised to the width, never clipped.
@@ -275,19 +372,19 @@ WHERE m.name = 'llama-bench' GROUP BY g.idx;
   Needs only runtime libraries that desktops already have (libX11, libGL/libEGL, libxkbcommon);
   fonts Inter and JetBrains Mono are used if installed. Unit: `contrib/systemd/benchit-panel.service`.
 
-## Crates
+### Crates
 
 * `benchit-telemetry-core` — library: `Collector`, `Snapshot` model, `Store`, panel renderers.
 * `benchit-telemetry` — binary: daemon, API (`benchit_telemetry::api::router`), CLI.
 * `benchit-telemetry-panel` — binary `benchit-panel`: native desktop panel.
 
-## Development
+## > make check
 
 ```sh
 cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 ```
 
-## License
+## > cat LICENSE
 
 Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT) at your option.
 Contributions are accepted under the same terms.
