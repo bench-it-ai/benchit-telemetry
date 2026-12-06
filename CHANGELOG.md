@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Fix: schema migration is now idempotent. A database already marked v3 by an earlier partial
+  build (only `samples.nvme_temp_c`, no `cpu_pkg_src` or `npu_*` columns, no `nvme_samples` or
+  `npu_samples`) broke inserts and made `/nvme` and `/npus` return 500. Every writer open now
+  checks all tables, indexes and columns (read-only fast path when complete), adds what is
+  missing, rebuilds `samples_wide` and then writes the version markers. Inserts name their
+  columns. Read-only opens of an incomplete schema return 503, not 500.
+- Fix: AMD APU detection. Strix Point (Radeon 880M/890M) has no `mem_info_vram_vendor` file, so
+  its iGPU was treated as discrete and its 53 W socket reading was shown as GPU power. A GPU is
+  integrated if the VRAM vendor is `unknown`, or the PCI ID is a known APU, or an AMD CPU has a
+  small carve-out and no `pp_dpm_pcie`. A named memory maker always means discrete.
+- Change: `amdgpu-socket` package power is no longer refused when an NVIDIA GPU is present (the
+  Ryzen + RTX laptops), and it picks the single integrated device even next to a discrete AMD
+  card.
+- Change: integrated GPUs no longer count toward `gpu_total_w` (an iGPU's hwmon power is socket
+  power). `est_total_w` is CPU package plus discrete GPUs, also when the package power comes
+  from RAPL. The iGPU row keeps its own `power_w`, shown as "socket power" in the panel.
 - Copy pass over docs, panel labels, doc comments and CLI text: US spelling throughout
   (utilization, labeled, honored, behavior, signaling, summarize, license, defense), typos
   fixed, filler and em dashes removed. The CPU readout in the panel is now labeled "util" (it
