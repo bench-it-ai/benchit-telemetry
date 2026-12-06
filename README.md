@@ -34,6 +34,22 @@ systemctl --user enable --now benchit-telemetry
 loginctl enable-linger "$USER"     # optional: keep logging without an active login
 ```
 
+Or do it all, panel and taskbar indicator included, with one script (no sudo, safe to re-run):
+
+```sh
+contrib/install.sh                 # builds if needed, installs binaries and user units, starts both
+contrib/install.sh --data-dir ~/telemetry   # keep an older data directory (an existing unit's is kept anyway)
+```
+
+It copies the binaries to `~/.local/bin` (previous ones as `*.prev`), installs the panel unit
+(previous one as `*.bak`; the logger unit is only installed when missing, so local flags survive),
+starts them with the graphical session, and on GNOME checks the AppIndicator extension: enabled
+already, or installed but not yet loaded by the running shell, or missing, in which case it is
+downloaded for your Shell version from extensions.gnome.org and enabled at user level. GNOME on
+Wayland loads extensions only at login, so log out and in once after the first install. Skip
+the extension with `--no-extension`. Without it the script prints the package command instead
+(`sudo dnf install gnome-shell-extension-appindicator`, or the `apt` equivalent).
+
 Requirements: Linux, a C compiler (SQLite is bundled), an NVIDIA driver for GPU metrics (optional:
 NVML, `libnvidia-ml.so.1`, is loaded at run time, and `nvidia-smi` is the fallback; build with
 `--no-default-features` to drop the NVML crate). Minimum Rust is 1.89 for the library, daemon
@@ -346,11 +362,13 @@ WHERE m.name = 'llama-bench' GROUP BY g.idx;
   e.g. `CPU 62° GPU 55°/48°` (one value per GPU, `telemetry stale` when the feed is over 60 s
   old), with a per-GPU tooltip. Left-click shows/hides the panel; its menu mirrors the panel
   menu (Show/Hide panel, Compact, Copy stats, the exports, Quit). It runs as long as the panel
-  service does (`--no-tray` turns it off). Stock GNOME Shell has no tray: enable the
-  "AppIndicator and KStatusNotifierItem Support" extension
-  (`appindicatorsupport@rgcjonas.gmail.com`; EPEL package `gnome-shell-extension-appindicator`
-  or extensions.gnome.org), then log out and back in once. KDE Plasma and most other desktops
-  show it without anything extra. Check registration with
+  service does (`--no-tray` turns it off). Stock GNOME Shell has no tray: `contrib/install.sh`
+  installs and enables the "AppIndicator and KStatusNotifierItem Support" extension
+  (`appindicatorsupport@rgcjonas.gmail.com`; or the EPEL package
+  `gnome-shell-extension-appindicator`), then log out and back in once. The item registers
+  itself as soon as a host appears. Until then **Hide panel** from the menu is refused (the panel
+  stays visible and says why), since nothing could bring it back; `benchit-panel --hide` still
+  works. KDE Plasma and most other desktops show it without anything extra. Check registration with
   `busctl --user get-property org.kde.StatusNotifierWatcher /StatusNotifierWatcher
   org.kde.StatusNotifierWatcher RegisteredStatusNotifierItems`.
 

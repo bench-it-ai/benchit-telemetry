@@ -12,6 +12,7 @@ use benchit_telemetry_core::model::Snapshot;
 use benchit_telemetry_core::{ExportRange, TempUnit};
 use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
 use ksni::{Category, Icon, MenuItem, ToolTip};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
@@ -111,12 +112,15 @@ pub struct Indicator {
     pub view: View,
     tx: Sender<Cmd>,
     wake: Arc<dyn Fn() + Send + Sync>,
+    /// False while no StatusNotifierWatcher is on the bus (stock GNOME without the AppIndicator
+    /// extension): nothing shows the item, so the panel must not hide itself.
+    hosted: Arc<AtomicBool>,
 }
 
 impl Indicator {
     /// `wake` is called after every command so the (possibly hidden) panel processes it.
-    pub fn new(view: View, tx: Sender<Cmd>, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
-        Self { view, tx, wake }
+    pub fn new(view: View, tx: Sender<Cmd>, wake: Arc<dyn Fn() + Send + Sync>, hosted: Arc<AtomicBool>) -> Self {
+        Self { view, tx, wake, hosted }
     }
 
     fn send(&self, c: Cmd) {
@@ -162,6 +166,20 @@ impl ksni::Tray for Indicator {
 
     fn tool_tip(&self) -> ToolTip {
         ToolTip { title: "benchit telemetry".into(), description: self.view.tip.clone(), ..Default::default() }
+    }
+
+    fn watcher_online(&self) {
+        self.hosted.store(true, Ordering::SeqCst);
+        eprintln!("benchit-panel: taskbar host online, indicator registered");
+    }
+
+    fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
+        self.hosted.store(false, Ordering::SeqCst);
+        eprintln!(
+            "benchit-panel: no taskbar host ({reason:?}); on GNOME enable the AppIndicator extension \
+             (appindicatorsupport@rgcjonas.gmail.com). The indicator appears once a host does"
+        );
+        true
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
@@ -246,6 +264,7 @@ mod tests {
             Arc::new(move || {
                 w.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }),
+            Arc::new(AtomicBool::new(true)),
         );
         let mut labels = Vec::new();
         fn walk(items: Vec<MenuItem<Indicator>>, t: &mut Indicator, labels: &mut Vec<String>) {
@@ -297,5 +316,27 @@ mod tests {
         assert_eq!(labels[0], "Hide panel");
         assert!(cmds.iter().all(|c| !matches!(c, Cmd::Do(Action::Export(..)))));
         assert_eq!(cmds.len(), 5);
+    }
+
+    #[test]
+    fn host_flag_follows_the_watcher() {
+        use ksni::Tray;
+        let (tx, _rx) = mpsc::channel();
+        let hosted = Arc::new(AtomicBool::new(true));
+        let t = Indicator::new(View::default(), tx, Arc::new(|| {}), hosted.clone());
+        assert!(t.watcher_offline(ksni::OfflineReason::No), "keep the item so it registers later");
+        assert!(!hosted.load(Ordering::SeqCst));
+        t.watcher_online();
+        assert!(hosted.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn label_is_published_for_the_ayatana_host() {
+        use ksni::Tray;
+        let (tx, _rx) = mpsc::channel();
+        let view = View { label: "CPU 62° GPU 55°".into(), ..Default::default() };
+        let t = Indicator::new(view, tx, Arc::new(|| {}), Arc::new(AtomicBool::new(true)));
+        assert_eq!(t.x_ayatana_label(), "CPU 62° GPU 55°");
+        assert!(t.title().contains("CPU 62°"));
     }
 }

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Taskbar indicator on GNOME. `contrib/install.sh` installs the binaries and user units, starts
+  them with the graphical session, and installs or enables the AppIndicator extension at user
+  level (it prints the dnf/apt command when it cannot). The indicator was running but had no
+  host: stock GNOME draws no tray items, so the top bar showed nothing. The panel now tracks
+  the host (`watcher_online`/`watcher_offline`) and refuses **Hide panel** while there is none.
+- CI runs shellcheck on `contrib/install.sh`.
 - Energy, cost and forecast. `GET /api/v1/energy` gives kWh and cost for the last 24h, 7d and 30d,
   integrated from the stored `est_total_w` samples with gaps skipped, each with a coverage
   percentage and a note when the data covers less than the window (30d is limited by retention).
