@@ -542,11 +542,13 @@ impl Store {
             bail!("database schema v{version} was written by a newer benchit-telemetry (this build understands up to v{SCHEMA_VERSION})");
         }
         // The full schema check is a dozen queries; the API opens a connection per request, so
-        // remember files (by device and inode, which a replaced file does not keep) that passed.
-        static CURRENT: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+        // remember files that passed, by device, inode and birth time: a deleted file's inode can
+        // be reused by a new (possibly incomplete) file, but the new file has a new birth time.
+        // Without a birth time (filesystems that don't record one) nothing is cached.
+        static CURRENT: std::sync::Mutex<Vec<(u64, u64, std::time::SystemTime)>> = std::sync::Mutex::new(Vec::new());
         let id = {
             use std::os::unix::fs::MetadataExt;
-            std::fs::metadata(&path).ok().map(|m| (m.dev(), m.ino()))
+            std::fs::metadata(&path).ok().and_then(|m| Some((m.dev(), m.ino(), m.created().ok()?)))
         };
         let known = id.is_some_and(|id| CURRENT.lock().is_ok_and(|c| c.contains(&id)));
         if version < SCHEMA_VERSION || !(known || schema_is_current(&conn)?) {
