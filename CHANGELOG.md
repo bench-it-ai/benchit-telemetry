@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.0.2 (2026-12-06)
 
 - Fix: `/api/v1/gpus`, `/nvme` and `/npus` returned only the oldest part of a long window on
   machines with more than one GPU, drive or NPU. The automatic `step` budgeted one row per
