@@ -59,13 +59,18 @@ pub fn flat_json(s: &Snapshot, rec: Option<&RecInfo>) -> Value {
         "cpu_mhz": s.cpu.mhz.map(|v| v as i64).unwrap_or(0),
         "load1": s.cpu.load1,
         "cpu_w": s.cpu.pkg_w,
+        "cpu_w_src": s.cpu.pkg_src,
         "sys_w": s.cpu.platform_w,
         "gpus": s.gpus.iter().map(|g| json!({
             "idx": g.idx, "name": g.name, "temp": g.temp_c, "power": g.power_w,
             "limit": g.power_limit_w.unwrap_or(0.0), "util": g.util_pct, "vram": g.vram_used_mb,
             "vram_total": g.vram_total_mb, "sm_mhz": g.sm_mhz, "mem_mhz": g.mem_mhz,
             "fan_pct": g.fan_pct, "pstate": g.pstate, "reasons": g.clk_event_reasons,
+            "vendor": g.vendor, "integrated": g.integrated,
         })).collect::<Vec<_>>(),
+        "nvme_temp": s.nvme_temp_c,
+        "nvme": s.nvme,
+        "npus": s.npus,
         "gpu_w": s.gpu_total_w,
         "est_total_w": s.est_total_w,
         "mem_total": s.mem.total_mb,
@@ -117,6 +122,16 @@ pub fn short_name(s: &str) -> String {
     }
     let words: Vec<&str> = out.split_whitespace().filter(|w| !w.ends_with("-Core")).collect();
     words.join(" ")
+}
+
+/// How the total power was put together, for a short suffix (empty when it is CPU + GPUs).
+pub fn power_note(s: &Snapshot) -> &'static str {
+    match (s.cpu.pkg_w.is_some(), s.cpu.pkg_src.as_deref(), s.gpu_total_w.is_some()) {
+        (false, _, _) => " (gpus only)",
+        (true, Some("amdgpu-socket"), _) => " (apu socket)",
+        (true, _, false) => " (cpu only)",
+        _ => "",
+    }
 }
 
 fn fit(line: String, width: usize) -> String {
@@ -194,11 +209,35 @@ pub fn text_with_unit(s: &Snapshot, width: usize, unit: crate::prefs::TempUnit) 
             s.fans.iter().map(|x| format!("{} {}", x.name, x.rpm)).collect::<Vec<_>>().join(", ")
         ));
     }
-    lines.push(format!(
-        "PWR  {} W total{}",
-        f(s.est_total_w, 0),
-        if s.cpu.pkg_w.is_none() { " (gpus only)" } else { "" }
-    ));
+    for d in &s.nvme {
+        let mut bits = vec![format!("{}{}", unit.format(d.composite_c, 0), unit.label())];
+        bits.extend(d.sensors.iter().map(|x| {
+            format!("{} {}{}", x.label.replace("Sensor ", "S"), unit.format(Some(x.temp_c), 0), unit.label())
+        }));
+        lines.push(format!("NVME {} {}", d.name, bits.join("  ")));
+    }
+    for n in &s.npus {
+        lines.push(format!("NPU{} {}", n.idx, short_name(&n.name)));
+        let mut bits = Vec::new();
+        if let Some(b) = n.busy_pct {
+            bits.push(format!("{b:.0}% busy"));
+        }
+        if let Some(m) = n.mhz {
+            bits.push(format!("{m:.0} MHz"));
+        }
+        if let Some(w) = n.power_w {
+            bits.push(format!("{w:.1} W"));
+        }
+        if let Some(st) = &n.state {
+            bits.push(st.clone());
+        }
+        if !bits.is_empty() {
+            lines.push(format!("  {}", bits.join("  ")));
+        }
+    }
+    if s.est_total_w.is_some() {
+        lines.push(format!("PWR  {} W total{}", f(s.est_total_w, 0), power_note(s)));
+    }
     lines.into_iter().map(|l| fit(l, width)).collect::<Vec<_>>().join("\n")
 }
 

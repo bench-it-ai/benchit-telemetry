@@ -12,14 +12,19 @@
 
 #![recursion_limit = "256"]
 
+pub mod amdgpu;
 pub mod collect;
+pub mod cpupower;
 pub mod gpu;
 pub mod model;
+pub mod npu;
+pub mod nvme;
 pub mod panel;
 pub mod parse;
 pub mod paths;
 pub mod prefs;
 pub mod store;
+pub(crate) mod sysfs;
 pub mod timefmt;
 
 pub use collect::{Collector, CollectorConfig};

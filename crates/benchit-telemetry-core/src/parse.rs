@@ -146,6 +146,8 @@ pub fn nvidia_smi_csv_with(out: &str, reasons: bool) -> Vec<Gpu> {
                 pstate: text(f[10]),
                 clk_event_reasons: if reasons { text(f[11]) } else { None },
                 name: f[ncols - 1].trim().to_string(),
+                vendor: Some("nvidia".into()),
+                integrated: None,
             })
         })
         .collect()

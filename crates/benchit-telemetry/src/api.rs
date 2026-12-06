@@ -207,6 +207,8 @@ fn data_routes() -> Router<AppState> {
         .route("/panel", get(current_panel))
         .route("/history", get(history))
         .route("/gpus", get(gpus))
+        .route("/nvme", get(nvme))
+        .route("/npus", get(npus))
         .route("/summary", get(summary))
         .route("/fields", get(fields))
 }
@@ -256,6 +258,7 @@ async fn index() -> Json<Value> {
             "GET /health", "GET /api/v1/current", "GET /api/v1/panel",
             "GET /api/v1/history?from=-1h&to=now&fields=cpu_util_pct,gpu_total_w&step=60&limit=10000",
             "GET /api/v1/gpus?from=-1h&to=now&idx=0&step=60",
+            "GET /api/v1/nvme?from=-1h&to=now&step=60", "GET /api/v1/npus?from=-1h&to=now&step=60",
             "GET /api/v1/summary?from=-15m&to=now | ?mark=NAME", "GET /api/v1/fields",
             "GET /api/v1/marks?limit=50", "POST /api/v1/marks {\"name\":..}",
             "POST /api/v1/marks/end {\"name\":..} | {\"id\":..}",
@@ -390,6 +393,38 @@ async fn gpus(State(st): State<AppState>, Query(q): Query<Range>) -> ApiResult<V
     Ok(Json(v))
 }
 
+async fn nvme(State(st): State<AppState>, Query(q): Query<Range>) -> ApiResult<Value> {
+    let st2 = st.clone();
+    let v = blocking(&st, move || {
+        let s = Store::open_readonly(&st2.db)?;
+        let (from, to) = window(&s, &q)?;
+        let (limit, step) = shape(&s, &q, from, to);
+        let rows = s.nvme_history(from, to, step, limit)?;
+        Ok(json!({
+            "from": from, "to": to, "step": step, "limit": limit, "count": rows.len(),
+            "truncated": rows.len() >= limit, "rows": rows
+        }))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+async fn npus(State(st): State<AppState>, Query(q): Query<Range>) -> ApiResult<Value> {
+    let st2 = st.clone();
+    let v = blocking(&st, move || {
+        let s = Store::open_readonly(&st2.db)?;
+        let (from, to) = window(&s, &q)?;
+        let (limit, step) = shape(&s, &q, from, to);
+        let rows = s.npu_history(from, to, step, limit)?;
+        Ok(json!({
+            "from": from, "to": to, "step": step, "limit": limit, "count": rows.len(),
+            "truncated": rows.len() >= limit, "rows": rows
+        }))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
 async fn summary(State(st): State<AppState>, Query(q): Query<Range>) -> ApiResult<Value> {
     let st2 = st.clone();
     let v = blocking(&st, move || {
@@ -402,9 +437,10 @@ async fn summary(State(st): State<AppState>, Query(q): Query<Range>) -> ApiResul
 }
 
 async fn fields() -> Json<Value> {
-    Json(
-        json!({ "samples": store::SAMPLE_FIELDS, "samples_text": store::SAMPLE_TEXT_FIELDS, "gpus": store::GPU_FIELDS }),
-    )
+    Json(json!({
+        "samples": store::SAMPLE_FIELDS, "samples_text": store::SAMPLE_TEXT_FIELDS, "gpus": store::GPU_FIELDS,
+        "nvme": store::NVME_FIELDS, "npus": store::NPU_FIELDS
+    }))
 }
 
 #[derive(Deserialize)]

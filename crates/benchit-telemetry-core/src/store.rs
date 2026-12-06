@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 
 /// Current schema version, stored in `PRAGMA user_version`.
 /// v1: initial. v2: `marks(name, id)` index and a four-GPU `samples_wide` view.
-pub const SCHEMA_VERSION: i64 = 2;
+/// v3: `nvme_samples` and `npu_samples` tables; new nullable columns `samples.cpu_pkg_src`,
+/// `nvme_temp_c`, `npu_busy_pct`, `npu_mhz` and `gpu_samples.vendor`, `integrated`.
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// A caller mistake (bad time expression, unknown field, ...): reported as HTTP 400.
 #[derive(Debug)]
@@ -68,6 +70,46 @@ CREATE INDEX IF NOT EXISTS gpu_samples_ts ON gpu_samples(ts);
 CREATE INDEX IF NOT EXISTS marks_name ON marks(name, id);
 "#;
 
+/// Columns added after v2 (`ALTER TABLE ... ADD COLUMN`, always at the end, all nullable), so old
+/// rows stay readable with NULL in the new columns.
+const V3_COLUMNS: &[(&str, &str, &str)] = &[
+    ("samples", "cpu_pkg_src", "TEXT"),
+    ("samples", "nvme_temp_c", "REAL"),
+    ("samples", "npu_busy_pct", "REAL"),
+    ("samples", "npu_mhz", "REAL"),
+    ("gpu_samples", "vendor", "TEXT"),
+    ("gpu_samples", "integrated", "INTEGER"),
+];
+
+const V3_TABLES: &str = r#"
+CREATE TABLE IF NOT EXISTS nvme_samples(
+  ts INTEGER NOT NULL, host TEXT NOT NULL, idx INTEGER NOT NULL, name TEXT, model TEXT,
+  composite_c REAL, sensors_json TEXT, source TEXT,
+  PRIMARY KEY(host, ts, idx));
+CREATE TABLE IF NOT EXISTS npu_samples(
+  ts INTEGER NOT NULL, host TEXT NOT NULL, idx INTEGER NOT NULL, driver TEXT, name TEXT, state TEXT,
+  busy_pct REAL, mhz REAL, max_mhz REAL, power_w REAL, mem_used_mb REAL, fw_version TEXT,
+  PRIMARY KEY(host, ts, idx));
+CREATE INDEX IF NOT EXISTS nvme_samples_ts ON nvme_samples(ts);
+CREATE INDEX IF NOT EXISTS npu_samples_ts ON npu_samples(ts);
+"#;
+
+fn migrate_v3(conn: &Connection) -> Result<()> {
+    for (table, col, ty) in V3_COLUMNS {
+        let have: bool = conn
+            .prepare(&format!("PRAGMA table_info({table})"))?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .iter()
+            .any(|c| c == col);
+        if !have {
+            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {ty}"), [])?;
+        }
+    }
+    conn.execute_batch(V3_TABLES)?;
+    Ok(())
+}
+
 /// Number of GPUs exposed as `gpuN_*` columns in `samples_wide`.
 pub const WIDE_GPUS: usize = 4;
 
@@ -100,9 +142,11 @@ fn init_schema(conn: &Connection) -> Result<()> {
         return Ok(());
     }
     // 0 = fresh database, or a v1 database from before user_version was used; 1 = v1.
-    // CREATE ... IF NOT EXISTS makes the same script both "create" and "migrate v1 -> v2".
+    // CREATE ... IF NOT EXISTS makes the same script both "create" and "migrate v1 -> v2";
+    // `migrate_v3` only adds what an older database lacks.
     let tx = conn.unchecked_transaction()?;
     tx.execute_batch(TABLES)?;
+    migrate_v3(&tx)?;
     tx.execute_batch(&wide_view_sql())?;
     tx.execute("INSERT OR REPLACE INTO meta VALUES('schema_version', ?1)", params![SCHEMA_VERSION.to_string()])?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -144,9 +188,12 @@ pub const SAMPLE_FIELDS: &[&str] = &[
     "bat_w",
     "ac_online",
     "uptime_s",
+    "nvme_temp_c",
+    "npu_busy_pct",
+    "npu_mhz",
 ];
 /// Text `samples` columns (returned as-is, never averaged).
-pub const SAMPLE_TEXT_FIELDS: &[&str] = &["host", "fans_json", "top_proc", "flags"];
+pub const SAMPLE_TEXT_FIELDS: &[&str] = &["host", "fans_json", "top_proc", "flags", "cpu_pkg_src"];
 /// Numeric `gpu_samples` columns.
 pub const GPU_FIELDS: &[&str] = &[
     "temp_c",
@@ -175,7 +222,13 @@ pub const SUMMARY_FIELDS: &[&str] = &[
     "disk_busy_pct",
     "net_rx_mbs",
     "net_tx_mbs",
+    "nvme_temp_c",
 ];
+
+/// Numeric `nvme_samples` columns.
+pub const NVME_FIELDS: &[&str] = &["composite_c"];
+/// Numeric `npu_samples` columns.
+pub const NPU_FIELDS: &[&str] = &["busy_pct", "mhz", "max_mhz", "power_w", "mem_used_mb"];
 
 /// A bare read-write SQLite connection (test helper; bypasses schema checks).
 #[doc(hidden)]
@@ -377,7 +430,7 @@ impl Store {
         let bat = s.battery.as_ref();
         tx.execute(
             "INSERT OR REPLACE INTO samples VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,\
-             ?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37)",
+             ?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41)",
             rusqlite::params![
                 s.ts,
                 s.host,
@@ -416,11 +469,41 @@ impl Store {
                 s.top_proc,
                 flags,
                 s.uptime_s,
+                s.cpu.pkg_src,
+                s.nvme_temp_c,
+                s.npus.iter().filter_map(|n| n.busy_pct).reduce(f64::max),
+                s.npus.iter().filter_map(|n| n.mhz).reduce(f64::max),
             ],
         )?;
+        for (i, d) in s.nvme.iter().enumerate() {
+            let sensors = (!d.sensors.is_empty()).then(|| serde_json::to_string(&d.sensors)).transpose()?;
+            tx.execute(
+                "INSERT OR REPLACE INTO nvme_samples VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                rusqlite::params![s.ts, s.host, i as i64, d.name, d.model, d.composite_c, sensors, d.source],
+            )?;
+        }
+        for n in &s.npus {
+            tx.execute(
+                "INSERT OR REPLACE INTO npu_samples VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                rusqlite::params![
+                    s.ts,
+                    s.host,
+                    n.idx,
+                    n.driver,
+                    n.name,
+                    n.state,
+                    n.busy_pct,
+                    n.mhz,
+                    n.max_mhz,
+                    n.power_w,
+                    n.mem_used_mb,
+                    n.fw_version
+                ],
+            )?;
+        }
         for g in &s.gpus {
             tx.execute(
-                "INSERT OR REPLACE INTO gpu_samples VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                "INSERT OR REPLACE INTO gpu_samples VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
                 rusqlite::params![
                     s.ts,
                     s.host,
@@ -437,6 +520,8 @@ impl Store {
                     g.fan_pct,
                     g.pstate,
                     g.clk_event_reasons,
+                    g.vendor,
+                    g.integrated.map(i64::from),
                 ],
             )?;
         }
@@ -450,6 +535,8 @@ impl Store {
         let cut = now - i64::from(retain_days) * 86400;
         let n = self.conn.execute("DELETE FROM samples WHERE ts < ?1", [cut])?;
         self.conn.execute("DELETE FROM gpu_samples WHERE ts < ?1", [cut])?;
+        self.conn.execute("DELETE FROM nvme_samples WHERE ts < ?1", [cut])?;
+        self.conn.execute("DELETE FROM npu_samples WHERE ts < ?1", [cut])?;
         self.conn.execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(n)
     }
@@ -589,6 +676,76 @@ impl Store {
                     .map(|s| s.to_string())
                     .chain(GPU_FIELDS.iter().map(|s| s.to_string()))
                     .chain(["pstate", "clk_event_reasons"].iter().map(|s| s.to_string()))
+                    .collect(),
+            )
+        };
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map(params![from, to, limit as i64], |r| row_to_map(r, &cols))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Rows from `nvme_samples` (one per drive per sample), bucketed like [`Store::gpu_history`].
+    pub fn nvme_history(&self, from: i64, to: i64, step: i64, limit: usize) -> Result<Vec<Map<String, Value>>> {
+        self.aux_history(
+            "nvme_samples",
+            &["name", "model", "source"],
+            NVME_FIELDS,
+            "sensors_json",
+            from,
+            to,
+            step,
+            limit,
+        )
+    }
+
+    /// Rows from `npu_samples` (one per NPU per sample), bucketed like [`Store::gpu_history`].
+    pub fn npu_history(&self, from: i64, to: i64, step: i64, limit: usize) -> Result<Vec<Map<String, Value>>> {
+        self.aux_history("npu_samples", &["driver", "name", "state"], NPU_FIELDS, "fw_version", from, to, step, limit)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn aux_history(
+        &self,
+        table: &str,
+        texts: &[&str],
+        nums: &[&str],
+        extra_text: &str,
+        from: i64,
+        to: i64,
+        step: i64,
+        limit: usize,
+    ) -> Result<Vec<Map<String, Value>>> {
+        let (sql, cols): (String, Vec<String>) = if step > 0 {
+            let sel: Vec<String> = nums.iter().map(|f| format!("avg({f}) AS {f}")).collect();
+            let tsel: Vec<String> = texts.iter().map(|f| format!("max({f})")).collect();
+            (
+                format!(
+                    "SELECT (ts/{step})*{step} AS bucket, idx, {}, count(*), {} FROM {table} \
+                     WHERE ts BETWEEN ?1 AND ?2 GROUP BY bucket, idx ORDER BY bucket, idx LIMIT ?3",
+                    tsel.join(", "),
+                    sel.join(", ")
+                ),
+                ["ts", "idx"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .chain(texts.iter().map(|s| s.to_string()))
+                    .chain(std::iter::once("n".to_string()))
+                    .chain(nums.iter().map(|s| s.to_string()))
+                    .collect(),
+            )
+        } else {
+            (
+                format!(
+                    "SELECT ts, idx, {}, {}, {extra_text} FROM {table} WHERE ts BETWEEN ?1 AND ?2 ORDER BY ts, idx LIMIT ?3",
+                    texts.join(", "),
+                    nums.join(", ")
+                ),
+                ["ts", "idx"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .chain(texts.iter().map(|s| s.to_string()))
+                    .chain(nums.iter().map(|s| s.to_string()))
+                    .chain(std::iter::once(extra_text.to_string()))
                     .collect(),
             )
         };
@@ -1171,12 +1328,113 @@ mod tests {
         assert!(Store::open_readonly(&p).is_err(), "read-only open must not pretend an old schema is current");
         let s = Store::open(&p).unwrap();
         assert_eq!(s.status().unwrap().schema_version, SCHEMA_VERSION);
-        assert_eq!(s.meta("schema_version").unwrap().as_deref(), Some("2"));
+        assert_eq!(s.meta("schema_version").unwrap().as_deref(), Some("3"));
         assert_eq!(s.count().unwrap(), 1, "data survives the migration");
         let idx: i64 =
             s.conn.query_row("SELECT count(*) FROM sqlite_master WHERE name='marks_name'", [], |r| r.get(0)).unwrap();
         assert_eq!(idx, 1);
         assert!(Store::open_readonly(&p).is_ok());
+    }
+
+    #[test]
+    fn migrates_v2_database_to_v3_keeping_old_rows() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("v2.db");
+        {
+            // exactly what a v2 build created: the v1 tables plus the v2 index, user_version 2
+            let c = Connection::open(&p).unwrap();
+            c.execute_batch(TABLES).unwrap();
+            c.execute("INSERT INTO samples(ts,host,cpu_util_pct,est_total_w) VALUES(1000,'h',42.0,100.0)", []).unwrap();
+            c.execute("INSERT INTO gpu_samples(ts,host,idx,name,power_w) VALUES(1000,'h',0,'G',100.0)", []).unwrap();
+            c.pragma_update(None, "user_version", 2).unwrap();
+        }
+        assert!(Store::open_readonly(&p).is_err(), "a v2 database must be migrated by a writer first");
+        let mut s = Store::open(&p).unwrap();
+        assert_eq!(s.status().unwrap().schema_version, 3);
+        // old rows are intact and the new columns read as NULL
+        let rows =
+            s.history(0, 2000, &["cpu_util_pct".into(), "nvme_temp_c".into(), "cpu_pkg_src".into()], 0, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["cpu_util_pct"], 42.0);
+        assert!(rows[0]["nvme_temp_c"].is_null() && rows[0]["cpu_pkg_src"].is_null());
+        let g = s.gpu_history(0, 2000, None, 0, 10).unwrap();
+        assert_eq!(g[0]["power_w"], 100.0);
+        // and new rows can be written next to them
+        let mut sn = snap(2000, 5.0);
+        sn.nvme_temp_c = Some(41.0);
+        s.insert(&sn).unwrap();
+        assert_eq!(s.count().unwrap(), 2);
+        // the migration is idempotent
+        drop(s);
+        Connection::open(&p).unwrap().pragma_update(None, "user_version", 2).unwrap();
+        assert_eq!(Store::open(&p).unwrap().count().unwrap(), 2);
+    }
+
+    #[test]
+    fn nvme_npu_and_package_source_roundtrip() {
+        use crate::model::{Npu, Nvme, NvmeSensor};
+        let d = tempfile::tempdir().unwrap();
+        let mut s = Store::open(d.path().join("m.db")).unwrap();
+        let mut sn = snap(1_000_000, 5.0);
+        sn.cpu.pkg_src = Some("amdgpu-socket".into());
+        sn.nvme = vec![Nvme {
+            name: "nvme0".into(),
+            model: Some("Test SSD".into()),
+            composite_c: Some(41.0),
+            sensors: vec![NvmeSensor { label: "Sensor 1".into(), temp_c: 43.0 }],
+            source: "hwmon".into(),
+        }];
+        sn.nvme_temp_c = Some(41.0);
+        sn.npus = vec![Npu {
+            idx: 0,
+            driver: "intel_vpu".into(),
+            name: "NPU".into(),
+            busy_pct: Some(12.5),
+            mhz: Some(800.0),
+            ..Default::default()
+        }];
+        sn.gpus[0].vendor = Some("amd".into());
+        sn.gpus[0].integrated = Some(true);
+        s.insert(&sn).unwrap();
+        let h = s
+            .history(
+                0,
+                2_000_000,
+                &["nvme_temp_c".into(), "npu_busy_pct".into(), "npu_mhz".into(), "cpu_pkg_src".into()],
+                0,
+                10,
+            )
+            .unwrap();
+        assert_eq!(h[0]["nvme_temp_c"], 41.0);
+        assert_eq!(h[0]["npu_busy_pct"], 12.5);
+        assert_eq!(h[0]["npu_mhz"], 800.0);
+        assert_eq!(h[0]["cpu_pkg_src"], "amdgpu-socket");
+        let n = s.nvme_history(0, 2_000_000, 0, 10).unwrap();
+        assert_eq!((n[0]["name"].as_str(), n[0]["composite_c"].as_f64()), (Some("nvme0"), Some(41.0)));
+        assert!(n[0]["sensors_json"].as_str().unwrap().contains("Sensor 1"));
+        let nb = s.nvme_history(0, 2_000_000, 60, 10).unwrap();
+        assert_eq!(nb[0]["composite_c"], 41.0);
+        let p = s.npu_history(0, 2_000_000, 0, 10).unwrap();
+        assert_eq!((p[0]["driver"].as_str(), p[0]["busy_pct"].as_f64()), (Some("intel_vpu"), Some(12.5)));
+        assert_eq!(s.npu_history(0, 2_000_000, 60, 10).unwrap()[0]["mhz"], 800.0);
+        // summaries include NVMe temperature; hosts without NVMe simply have no such metric
+        let sm = s.summary(0, 2_000_000).unwrap();
+        assert!(sm.metrics.iter().any(|m| m.field == "nvme_temp_c"));
+        // pruning also clears the new tables
+        s.prune(1, 1_000_000 + 10 * 86400).unwrap();
+        assert!(s.nvme_history(0, 2_000_000, 0, 10).unwrap().is_empty());
+        assert!(s.npu_history(0, 2_000_000, 0, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn hosts_without_the_new_sources_store_no_extra_rows() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = Store::open(d.path().join("m.db")).unwrap();
+        s.insert(&snap(1_000_000, 5.0)).unwrap();
+        assert!(s.nvme_history(0, 2_000_000, 0, 10).unwrap().is_empty());
+        assert!(s.npu_history(0, 2_000_000, 0, 10).unwrap().is_empty());
+        let h = s.history(0, 2_000_000, &["nvme_temp_c".into()], 0, 10).unwrap();
+        assert!(h[0]["nvme_temp_c"].is_null());
     }
 
     #[test]

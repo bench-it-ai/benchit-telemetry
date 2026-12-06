@@ -1,6 +1,9 @@
 //! Hardware collection from `/proc`, `/sys` and `nvidia-smi`.
+use crate::cpupower::{self, Energy, PkgSource};
 use crate::gpu::{GpuConfig, GpuPoller};
 use crate::model::*;
+use crate::npu;
+use crate::nvme::{self, NvmeSource};
 use crate::parse::{self, DiskCounters};
 use crate::timefmt::now_f64;
 use std::collections::HashMap;
@@ -17,6 +20,10 @@ pub struct CollectorConfig {
     pub home: Option<PathBuf>,
     /// Query NVIDIA GPUs (NVML, falling back to `nvidia-smi`; skipped automatically if neither exists).
     pub nvidia: bool,
+    /// Read AMD GPUs from the `amdgpu` driver's sysfs/hwmon files (skipped when none exist).
+    pub amd: bool,
+    /// How often NVMe temperatures are re-read (each read is a device query).
+    pub nvme_period: Duration,
     /// GPU backend settings (timeout, poll period). `gpu.root` is overridden by `root`.
     pub gpu: GpuConfig,
     /// Scan `/proc/<pid>` for the largest resident process.
@@ -35,6 +42,8 @@ impl Default for CollectorConfig {
             root: PathBuf::from("/"),
             home: std::env::var_os("HOME").map(PathBuf::from),
             nvidia: true,
+            amd: true,
+            nvme_period: Duration::from_secs(10),
             gpu: GpuConfig::default(),
             top_process: true,
             top_process_period: Duration::from_secs(10),
@@ -42,12 +51,6 @@ impl Default for CollectorConfig {
             gpu_temp_warn_c: 88.0,
         }
     }
-}
-
-#[derive(Debug, Clone)]
-struct Energy {
-    path: PathBuf,
-    range: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -68,6 +71,8 @@ struct Prev {
     vm: HashMap<String, u64>,
     pkg_uj: Option<u64>,
     psys_uj: Option<u64>,
+    /// Cumulative NPU busy time (µs) per NPU index.
+    npu_busy_us: HashMap<u32, u64>,
 }
 
 /// Stateful collector; call [`Collector::sample`] periodically. Rates are computed from the
@@ -78,9 +83,13 @@ pub struct Collector {
     cpu_model: Option<String>,
     threads: usize,
     temps: TempSources,
-    pkg: Option<Energy>,
+    pkg: Option<PkgSource>,
     psys: Option<Energy>,
     gpu: Option<GpuPoller>,
+    nvme: NvmeSource,
+    nvme_cache: Option<(Instant, Vec<Nvme>)>,
+    /// Number of NVIDIA PCI GPUs; AMD GPU indices start after them so the two never collide.
+    nvidia_slots: u32,
     gpu_first: bool,
     prev: Option<Prev>,
     /// Counters at the last storage-interval boundary (see [`Collector::interval_snapshot`]).
@@ -125,7 +134,9 @@ impl Collector {
             .map(|(_, v)| v.trim().to_string());
         let threads = cpuinfo.lines().filter(|l| l.starts_with("processor")).count();
         let temps = discover_temps(&cfg.root.join("sys/class/hwmon"));
-        let (pkg, psys) = discover_rapl(&cfg.root.join("sys/class/powercap"));
+        let (pkg, psys) = cpupower::discover(&cfg.root);
+        let nvidia_slots = crate::gpu::nvidia_pci(&cfg.root).len() as u32;
+        let nvme = NvmeSource::new(cfg.root.clone());
         let gpu = cfg.nvidia.then(|| {
             let mut g = cfg.gpu.clone();
             g.root = cfg.root.clone();
@@ -140,6 +151,9 @@ impl Collector {
             pkg,
             psys,
             gpu,
+            nvme,
+            nvme_cache: None,
+            nvidia_slots,
             gpu_first: true,
             prev: None,
             interval_base: None,
@@ -152,9 +166,15 @@ impl Collector {
         &self.host
     }
 
-    /// Whether a readable RAPL package counter was found (so `pkg_w` can be reported).
+    /// Whether a readable package-power source was found (so `pkg_w` can be reported).
     pub fn has_pkg_power(&self) -> bool {
         self.pkg.is_some()
+    }
+
+    /// Name of the package-power source in use (`powercap-rapl`, `amd_energy`, `zenpower`,
+    /// `amdgpu-socket`), if any.
+    pub fn pkg_source(&self) -> Option<&'static str> {
+        self.pkg.as_ref().map(PkgSource::src)
     }
 
     fn p(&self, rel: &str) -> PathBuf {
@@ -170,7 +190,7 @@ impl Collector {
         if self.discovered.elapsed() > Duration::from_secs(600) {
             // sensor drivers (k10temp, nvidia, ...) can appear after boot
             self.temps = discover_temps(&self.cfg.root.join("sys/class/hwmon"));
-            let (pkg, psys) = discover_rapl(&self.cfg.root.join("sys/class/powercap"));
+            let (pkg, psys) = cpupower::discover(&self.cfg.root);
             (self.pkg, self.psys) = (pkg, psys);
             self.discovered = Instant::now();
         }
@@ -192,7 +212,15 @@ impl Collector {
                 s.cpu.temp2_c = hottest(dir);
             }
         }
-        cur.pkg_uj = self.pkg.as_ref().and_then(|e| read_u64(&e.path));
+        s.cpu.pkg_src = self.pkg.as_ref().map(|p| p.src().to_string());
+        cur.pkg_uj = match &self.pkg {
+            Some(PkgSource::Counter { energy, .. }) => read_u64(&energy.path),
+            Some(p @ PkgSource::Instant { .. }) => {
+                s.cpu.pkg_w = p.instant_watts();
+                None
+            }
+            None => None,
+        };
         cur.psys_uj = self.psys.as_ref().and_then(|e| read_u64(&e.path));
 
         // Memory
@@ -223,6 +251,13 @@ impl Collector {
         cur.net = parse::net_dev(&read(self.p("proc/net/dev")).unwrap_or_default(), |n| {
             netdir.join(n).join("device").exists()
         });
+        // NPUs first: their busy % is derived from counters in `fill_rates`
+        for r in npu::read_all(&self.cfg.root) {
+            if let Some(us) = r.busy_us {
+                cur.npu_busy_us.insert(r.npu.idx, us);
+            }
+            s.npus.push(r.npu);
+        }
         if let Some(p) = prev.as_ref() {
             self.fill_rates(&mut s, p, &cur);
         }
@@ -234,6 +269,15 @@ impl Collector {
             self.gpu_first = false;
             s.gpus = g.latest(wait);
         }
+        if self.cfg.amd {
+            s.gpus.extend(crate::amdgpu::read_all(&self.cfg.root, self.nvidia_slots));
+        }
+        // NVMe temperatures (cached between polls), NPUs
+        if self.nvme_cache.as_ref().is_none_or(|(t, _)| t.elapsed() >= self.cfg.nvme_period) {
+            self.nvme_cache = Some((Instant::now(), self.nvme.poll()));
+        }
+        s.nvme = self.nvme_cache.as_ref().map(|(_, v)| v.clone()).unwrap_or_default();
+        s.nvme_temp_c = nvme::hottest(&s.nvme);
         recompute_totals(&mut s);
         s.fans = fans(&self.p("sys/class/hwmon"));
         s.battery = battery(&self.p("sys/class/power_supply"));
@@ -258,14 +302,23 @@ impl Collector {
                 s.cpu.util_pct = Some(round(100.0 * (b1.saturating_sub(b0)) as f64 / (t1 - t0) as f64, 1));
             }
         }
-        let watts = |e: &Option<Energy>, c: Option<u64>, o: Option<u64>| match (e, c, o) {
+        let watts = |e: Option<&Energy>, c: Option<u64>, o: Option<u64>| match (e, c, o) {
             (Some(e), Some(c), Some(o)) => {
                 parse::wrapping_delta_checked(o, c, e.range).map(|d| round(d as f64 / 1e6 / dt, 1))
             }
             _ => None,
         };
-        s.cpu.pkg_w = watts(&self.pkg, cur.pkg_uj, p.pkg_uj);
-        s.cpu.platform_w = watts(&self.psys, cur.psys_uj, p.psys_uj);
+        if let Some(PkgSource::Counter { energy, .. }) = &self.pkg {
+            s.cpu.pkg_w = watts(Some(energy), cur.pkg_uj, p.pkg_uj);
+        }
+        s.cpu.platform_w = watts(self.psys.as_ref(), cur.psys_uj, p.psys_uj);
+        for n in &mut s.npus {
+            if let (Some(c), Some(o)) = (cur.npu_busy_us.get(&n.idx), p.npu_busy_us.get(&n.idx)) {
+                if c >= o {
+                    n.busy_pct = Some(round((100.0 * (c - o) as f64 / (dt * 1e6)).min(100.0), 1));
+                }
+            }
+        }
         let rate = |k: &str| match (cur.vm.get(k), p.vm.get(k)) {
             (Some(c), Some(o)) => Some(round(c.saturating_sub(*o) as f64 / dt, 0)),
             _ => None,
@@ -307,7 +360,13 @@ impl Collector {
         let cur = self.prev.clone();
         if let (Some(base), Some(c)) = (self.interval_base.take(), cur.as_ref()) {
             out.cpu.util_pct = None;
-            out.cpu.pkg_w = None;
+            // a point-in-time power reading cannot be recomputed from counters; keep the snapshot's
+            if !self.pkg.as_ref().is_some_and(PkgSource::is_instant) {
+                out.cpu.pkg_w = None;
+            }
+            for n in &mut out.npus {
+                n.busy_pct = None;
+            }
             out.cpu.platform_w = None;
             out.mem.majflt_s = None;
             out.mem.swpin_s = None;
@@ -512,31 +571,6 @@ pub fn unreadable_rapl_zones(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn discover_rapl(powercap: &Path) -> (Option<Energy>, Option<Energy>) {
-    let (mut pkg, mut psys) = (None, None);
-    let mut dirs: Vec<PathBuf> =
-        fs::read_dir(powercap).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default();
-    dirs.sort();
-    for d in dirs {
-        let fname = d.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-        // top-level zones only (intel-rapl:0, not intel-rapl:0:0)
-        if fname.matches(':').count() != 1 {
-            continue;
-        }
-        let e = d.join("energy_uj");
-        if fs::read_to_string(&e).is_err() {
-            continue; // usually root-only
-        }
-        let en = Energy { path: e, range: read_u64(d.join("max_energy_range_uj")).unwrap_or(0) };
-        match read_trim(d.join("name")).as_deref() {
-            Some("package-0") | Some("package") if pkg.is_none() => pkg = Some(en),
-            Some("psys") | Some("platform") if psys.is_none() => psys = Some(en),
-            _ => {}
-        }
-    }
-    (pkg, psys)
-}
-
 fn fans(hwmon: &Path) -> Vec<Fan> {
     let mons = hwmons(hwmon);
     let prefer = mons.iter().find(|(n, _)| n == "alienware_wmi").map(|(_, p)| p.clone());
@@ -609,9 +643,19 @@ fn battery(ps: &Path) -> Option<Battery> {
 }
 
 /// GPU board power + CPU package power (both estimates; see `energy_sources` in summaries).
+/// Computed from whatever is available; `None` only when there is neither a GPU power reading
+/// nor a CPU package reading. When the package power is the APU socket power (`amdgpu-socket`)
+/// it already includes the integrated GPU, so that GPU is not added a second time.
 pub fn recompute_totals(s: &mut Snapshot) {
     s.gpu_total_w = (!s.gpus.is_empty()).then(|| round(s.gpus.iter().filter_map(|g| g.power_w).sum::<f64>(), 1));
-    s.est_total_w = match (s.gpu_total_w, s.cpu.pkg_w) {
+    let socket = s.cpu.pkg_src.as_deref() == Some("amdgpu-socket") && s.cpu.pkg_w.is_some();
+    let gpu_for_total: Option<f64> = if socket {
+        let dgpu: Vec<f64> = s.gpus.iter().filter(|g| g.integrated != Some(true)).filter_map(|g| g.power_w).collect();
+        (!dgpu.is_empty()).then(|| dgpu.iter().sum())
+    } else {
+        s.gpu_total_w
+    };
+    s.est_total_w = match (gpu_for_total, s.cpu.pkg_w) {
         (None, None) => None,
         (g, c) => Some(round(g.unwrap_or(0.0) + c.unwrap_or(0.0), 1)),
     };
@@ -865,5 +909,125 @@ mod tests {
         w(r, "sys/class/hwmon/hwmon0/temp2_input", "60000\n");
         let s = quiet(r).sample();
         assert_eq!((s.cpu.temp_c, s.cpu.temp2_c), (Some(60.0), Some(60.0)));
+    }
+
+    // ---- AMD APU without readable powercap, NVMe, NPU ----------------------------------
+
+    fn amd_basic(r: &Path) {
+        basic(r);
+        w(
+            r,
+            "proc/cpuinfo",
+            "processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel name\t: AMD Ryzen AI 9 HX 470 w/ Radeon 890M\n",
+        );
+    }
+
+    #[test]
+    fn amd_apu_package_power_comes_from_the_igpu_socket_sensor() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        amd_basic(r);
+        crate::amdgpu::fixtures::amd_card(r, false, "power1_average", "30500000\n");
+        let mut c = quiet(r);
+        assert_eq!(c.pkg_source(), Some("amdgpu-socket"));
+        let s = c.sample();
+        assert_eq!(s.cpu.pkg_w, Some(30.5), "available on the very first sample, no counters needed");
+        assert_eq!(s.cpu.pkg_src.as_deref(), Some("amdgpu-socket"));
+        assert_eq!(s.gpus.len(), 1);
+        assert_eq!((s.gpus[0].vendor.as_deref(), s.gpus[0].integrated), (Some("amd"), Some(true)));
+        assert_eq!(s.gpu_total_w, Some(30.5));
+        assert_eq!(s.est_total_w, Some(30.5), "socket power already includes the iGPU: not counted twice");
+        assert!(s.nvme.is_empty() && s.nvme_temp_c.is_none() && s.npus.is_empty());
+        // the stored interval snapshot keeps the point reading
+        let st = c.interval_snapshot(&s, 1e6);
+        let s2 = c.sample();
+        let st2 = c.interval_snapshot(&s2, 1e6);
+        assert_eq!(st.cpu.pkg_w, Some(30.5));
+        assert_eq!(st2.cpu.pkg_w, Some(30.5));
+    }
+
+    #[test]
+    fn amd_energy_counter_gives_watts_between_samples() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        amd_basic(r);
+        w(r, "sys/class/hwmon/hwmon1/name", "amd_energy\n");
+        w(r, "sys/class/hwmon/hwmon1/energy1_label", "Esocket0\n");
+        w(r, "sys/class/hwmon/hwmon1/energy1_input", "1000000\n");
+        let mut c = quiet(r);
+        assert_eq!(c.pkg_source(), Some("amd_energy"));
+        let s0 = c.sample();
+        assert_eq!(s0.cpu.pkg_w, None, "a counter needs two samples");
+        std::thread::sleep(Duration::from_millis(50));
+        w(r, "sys/class/hwmon/hwmon1/energy1_input", "6000000\n");
+        let s1 = c.sample();
+        let w1 = s1.cpu.pkg_w.unwrap();
+        assert!(w1 > 10.0 && w1 < 200.0, "5 J in ~50 ms is about 100 W, got {w1}");
+        assert_eq!(s1.est_total_w, Some(w1), "total from the CPU alone when there is no GPU");
+    }
+
+    #[test]
+    fn total_is_hidden_only_when_nothing_is_available() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        amd_basic(r);
+        let s = quiet(r).sample();
+        assert_eq!((s.cpu.pkg_w, s.gpu_total_w, s.est_total_w), (None, None, None));
+        // a dGPU with power but no CPU package reading still yields a total (gpus only)
+        let mut s2 =
+            Snapshot { gpus: vec![Gpu { idx: 0, power_w: Some(50.0), ..Default::default() }], ..Default::default() };
+        recompute_totals(&mut s2);
+        assert_eq!(s2.est_total_w, Some(50.0));
+        // RAPL-style: discrete GPU is added to the package power
+        s2.cpu.pkg_w = Some(20.0);
+        s2.cpu.pkg_src = Some("powercap-rapl".into());
+        recompute_totals(&mut s2);
+        assert_eq!(s2.est_total_w, Some(70.0));
+        // APU socket power + a discrete GPU: iGPU excluded, dGPU added
+        s2.cpu.pkg_src = Some("amdgpu-socket".into());
+        s2.gpus.push(Gpu { idx: 1, power_w: Some(30.0), integrated: Some(true), ..Default::default() });
+        recompute_totals(&mut s2);
+        assert_eq!(s2.est_total_w, Some(70.0));
+    }
+
+    #[test]
+    fn npu_busy_percent_is_derived_from_the_counter() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        basic(r);
+        let dev = r.join("sys/devices/pci0000:00/0000:00:0b.0");
+        std::fs::create_dir_all(dev.join("accel/accel0")).unwrap();
+        std::fs::create_dir_all(r.join("sys/bus/pci/drivers/intel_vpu")).unwrap();
+        std::os::unix::fs::symlink(r.join("sys/bus/pci/drivers/intel_vpu"), dev.join("driver")).unwrap();
+        std::fs::create_dir_all(r.join("sys/class/accel")).unwrap();
+        std::os::unix::fs::symlink(dev.join("accel/accel0"), r.join("sys/class/accel/accel0")).unwrap();
+        std::os::unix::fs::symlink(&dev, dev.join("accel/accel0/device")).unwrap();
+        w(&dev, "npu_busy_time_us", "0\n");
+        w(&dev, "npu_current_frequency_mhz", "1000\n");
+        let mut c = quiet(r);
+        let s0 = c.sample();
+        assert_eq!(s0.npus.len(), 1);
+        assert_eq!(s0.npus[0].busy_pct, None, "no rate on the first sample");
+        std::thread::sleep(Duration::from_millis(100));
+        w(&dev, "npu_busy_time_us", "50000\n"); // 50 ms busy in ~100 ms
+        let s1 = c.sample();
+        let b = s1.npus[0].busy_pct.unwrap();
+        assert!(b > 10.0 && b <= 100.0, "{b}");
+        assert_eq!(s1.npus[0].mhz, Some(1000.0));
+    }
+
+    #[test]
+    fn nvme_is_read_and_cached_between_polls() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        basic(r);
+        w(r, "sys/class/hwmon/hwmon3/name", "nvme\n");
+        w(r, "sys/class/hwmon/hwmon3/temp1_label", "Composite\n");
+        w(r, "sys/class/hwmon/hwmon3/temp1_input", "40000\n");
+        let mut c = quiet(r);
+        let s = c.sample();
+        assert_eq!(s.nvme_temp_c, Some(40.0));
+        w(r, "sys/class/hwmon/hwmon3/temp1_input", "70000\n");
+        assert_eq!(c.sample().nvme_temp_c, Some(40.0), "re-read only every nvme_period");
     }
 }

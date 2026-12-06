@@ -129,6 +129,7 @@ impl GpuSource {
             idx,
             name: self.names.get(&idx).cloned().unwrap_or_else(|| "NVIDIA GPU (runtime-suspended)".into()),
             pstate: Some("D3".into()),
+            vendor: Some("nvidia".into()),
             ..Default::default()
         }
     }
@@ -249,6 +250,8 @@ impl GpuSource {
                 fan_pct: d.fan_speed(0).ok().map(f64::from),
                 pstate,
                 clk_event_reasons: d.current_throttle_reasons().ok().map(|r| format!("0x{:016X}", r.bits())),
+                vendor: Some("nvidia".into()),
+                integrated: None,
             });
         }
         Ok(out)
