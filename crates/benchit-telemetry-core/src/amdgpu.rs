@@ -158,7 +158,7 @@ pub fn read_all(root: &Path, idx_base: u32) -> Vec<Gpu> {
         .collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod fixtures {
     use std::fs;
     use std::path::Path;
@@ -212,7 +212,7 @@ pub(crate) mod fixtures {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::fixtures::*;
     use super::*;

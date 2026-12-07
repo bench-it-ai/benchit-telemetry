@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod sys;
+
 #[derive(Parser)]
 #[command(
     name = "benchit-telemetry",
@@ -22,6 +24,7 @@ use std::time::Duration;
 struct Cli {
     /// Data directory (database, panel feeds). Default: $BENCHIT_TELEMETRY_DIR, else an existing legacy
     /// ~/telemetry (if it holds metrics.db), else ~/.local/state/benchit-telemetry
+    /// (Windows: %LOCALAPPDATA%\benchit-telemetry)
     #[arg(long, global = true, env = "BENCHIT_TELEMETRY_DIR")]
     dir: Option<PathBuf>,
     /// Database path (default: <dir>/metrics.db)
@@ -308,35 +311,6 @@ fn print_rows(rows: &[serde_json::Map<String, serde_json::Value>], json: bool) -
 static GOT_SIGNAL: AtomicI32 = AtomicI32::new(0);
 static CHILD_PID: AtomicI32 = AtomicI32::new(0);
 
-extern "C" fn on_signal(sig: libc::c_int, info: *mut libc::siginfo_t, _ctx: *mut libc::c_void) {
-    GOT_SIGNAL.store(sig, Ordering::SeqCst);
-    let child = CHILD_PID.load(Ordering::SeqCst);
-    // SAFETY: only async-signal-safe operations (atomics and kill(2)) happen here, and `info`
-    // is the valid pointer the kernel passes to an SA_SIGINFO handler.
-    unsafe {
-        // A terminal's Ctrl-C reaches the whole foreground process group, child included, so
-        // forward only signals sent to us alone by kill(2) (si_code <= 0), not tty-generated ones.
-        if child > 0 && !info.is_null() && (*info).si_code <= 0 {
-            libc::kill(child, sig);
-        }
-    }
-}
-
-/// Make SIGINT/SIGTERM/SIGHUP record themselves instead of killing `run`, so it can always close
-/// its mark and remove its fast-mode lease. Child processes get default dispositions back on exec.
-fn install_signal_handlers() {
-    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        // SAFETY: a zeroed sigaction is a valid starting point; the handler is async-signal-safe.
-        unsafe {
-            let mut sa: libc::sigaction = std::mem::zeroed();
-            sa.sa_sigaction = on_signal as extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) as usize;
-            sa.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
-            libc::sigemptyset(&mut sa.sa_mask);
-            libc::sigaction(sig, &sa, std::ptr::null_mut());
-        }
-    }
-}
-
 /// Sleep up to `d`, returning early if a signal arrived.
 fn interruptible_sleep(d: Duration) {
     let end = std::time::Instant::now() + d;
@@ -358,18 +332,6 @@ fn shell_join(args: &[String]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-fn signal_name(sig: i32) -> String {
-    match sig {
-        libc::SIGINT => "SIGINT".into(),
-        libc::SIGTERM => "SIGTERM".into(),
-        libc::SIGHUP => "SIGHUP".into(),
-        libc::SIGKILL => "SIGKILL".into(),
-        libc::SIGSEGV => "SIGSEGV".into(),
-        libc::SIGABRT => "SIGABRT".into(),
-        other => format!("signal {other}"),
-    }
 }
 
 fn daemon_is_feeding(dir: &Path) -> bool {
@@ -398,7 +360,7 @@ impl Drop for LeaseGuard {
 /// the lease always removed. Returns the exit code to use: the child's, or 128+signal, or 127/126
 /// when the command could not be started.
 fn run_command(ctx: &Ctx, name: &str, command: &[String]) -> Result<i32> {
-    install_signal_handlers();
+    sys::install_signal_handlers();
     let s = ctx.rw()?;
     let host = collect::hostname(Path::new("/"));
     let pid = std::process::id();
@@ -452,8 +414,7 @@ fn run_command(ctx: &Ctx, name: &str, command: &[String]) -> Result<i32> {
                 CHILD_PID.store(child.id() as i32, Ordering::SeqCst);
                 let early = GOT_SIGNAL.load(Ordering::SeqCst);
                 if early != 0 {
-                    // SAFETY: plain kill(2) to the child we just spawned.
-                    unsafe { libc::kill(child.id() as i32, early) };
+                    sys::forward_early(&mut child, early);
                 }
                 let status = loop {
                     match child.try_wait() {
@@ -464,18 +425,17 @@ fn run_command(ctx: &Ctx, name: &str, command: &[String]) -> Result<i32> {
                 };
                 CHILD_PID.store(0, Ordering::SeqCst);
                 let got = GOT_SIGNAL.load(Ordering::SeqCst);
-                use std::os::unix::process::ExitStatusExt;
                 match status {
-                    Some(st) => match (st.code(), st.signal()) {
-                        (Some(c), _) => {
+                    Some(st) => match (st.code(), sys::exit_signal(&st)) {
+                        (_, Some(sig)) => {
+                            note = Some(format!("terminated by {}", sys::signal_name(sig)));
+                            128 + sig
+                        }
+                        (Some(c), None) => {
                             if got != 0 {
-                                note = Some(format!("run received {}", signal_name(got)));
+                                note = Some(format!("run received {}", sys::signal_name(got)));
                             }
                             c
-                        }
-                        (None, Some(sig)) => {
-                            note = Some(format!("terminated by {}", signal_name(sig)));
-                            128 + sig
                         }
                         _ => 1,
                     },
@@ -504,11 +464,7 @@ fn run_command(ctx: &Ctx, name: &str, command: &[String]) -> Result<i32> {
 }
 
 fn main() -> Result<()> {
-    // Behave like a normal Unix filter when piped into `head` etc.
-    // SAFETY: called before any other threads exist; restores the default SIGPIPE action.
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
+    sys::restore_default_sigpipe();
     let cli = Cli::parse();
     let dir = cli.dir.clone().unwrap_or_else(paths::default_dir);
     let db = cli.db.clone().unwrap_or_else(|| dir.join(paths::DB_FILE));

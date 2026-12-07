@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Windows port of the core library, daemon, API and CLI (x86_64 and ARM64). The collector reads
+  CPU, memory, swap, disk, network, battery, filesystem and top-process figures through Win32
+  calls (`winsys` module), and `panel`, `current`, `history`, `run` and the API behave as on Linux.
+  Temperatures, fans, RAPL package power, NPUs and AMD GPU sysfs data are not available there and
+  stay `null`. Linux behavior is unchanged: the Windows code is behind `cfg(windows)`, and
+  `libc` is now a Unix-only dependency.
+- `contrib/install.ps1`: per-user install with a logon scheduled task, no administrator rights.
+- CI: a Windows job (x64 test run, ARM64 build).
+- The panel text labels the root filesystem `C:` instead of `/` when the snapshot came from Windows.
+
 ## 0.0.2 (2026-12-06)
 
 - Fix: `/api/v1/gpus`, `/nvme` and `/npus` returned only the oldest part of a long window on

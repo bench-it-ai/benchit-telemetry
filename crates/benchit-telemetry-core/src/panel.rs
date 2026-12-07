@@ -134,6 +134,16 @@ pub fn power_note(s: &Snapshot) -> &'static str {
     }
 }
 
+/// Label of the root filesystem: `/`, or the drive (`C:`) when the collector ran on Windows.
+fn root_label(path: &str) -> &str {
+    let b = path.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        &path[..2]
+    } else {
+        "/"
+    }
+}
+
 fn fit(line: String, width: usize) -> String {
     if line.chars().count() <= width {
         line
@@ -192,7 +202,7 @@ pub fn text_with_unit(s: &Snapshot, width: usize, unit: crate::prefs::TempUnit) 
     for fs in &s.disk.filesystems {
         lines.push(format!(
             "DISK {} {:.0}/{:.0} GB ({:.0}%)",
-            if fs.role == "root" { "/" } else { "home" },
+            if fs.role == "root" { root_label(&fs.path) } else { "home" },
             fs.used_gb,
             fs.total_gb,
             fs.used_pct
@@ -245,6 +255,13 @@ pub fn text_with_unit(s: &Snapshot, width: usize, unit: crate::prefs::TempUnit) 
 mod tests {
     use super::*;
     use crate::model::*;
+
+    #[test]
+    fn root_label_is_slash_or_drive() {
+        assert_eq!(root_label("/"), "/");
+        assert_eq!(root_label("C:\\"), "C:");
+        assert_eq!(root_label("d:/"), "d:");
+    }
 
     fn sample() -> Snapshot {
         Snapshot {

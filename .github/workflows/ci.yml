@@ -31,6 +31,20 @@ jobs:
       - run: cargo doc --workspace --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+          targets: aarch64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # the native panel (benchit-panel) is Linux-only; core, daemon, API and CLI are the Windows port
+      - run: cargo clippy -p benchit-telemetry-core -p benchit-telemetry --all-targets --locked -- -D warnings
+      - run: cargo test -p benchit-telemetry-core -p benchit-telemetry --locked
+      - run: cargo build --release -p benchit-telemetry --locked --target aarch64-pc-windows-msvc
   msrv:
     runs-on: ubuntu-latest
     timeout-minutes: 30
