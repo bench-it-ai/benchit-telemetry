@@ -393,8 +393,7 @@ pub fn top_process() -> Option<String> {
     let rd64 = |off: usize| buf.get(off..off + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])));
     let mut best: Option<(u64, usize, usize)> = None; // (working set, name offset, name length in bytes)
     let mut off = 0usize;
-    loop {
-        let (Some(next), Some(ws), Some(pid)) = (rd32(off), rd64(off + WORKING_SET), rd64(off + PID)) else { break };
+    while let (Some(next), Some(ws), Some(pid)) = (rd32(off), rd64(off + WORKING_SET), rd64(off + PID)) {
         let name_len = buf
             .get(off + IMAGE_NAME..off + IMAGE_NAME + 2)
             .map_or(0, |b| usize::from(u16::from_le_bytes([b[0], b[1]])));
@@ -412,7 +411,7 @@ pub fn top_process() -> Option<String> {
         off += next as usize;
     }
     let (ws, rel, len) = best?;
-    let units: Vec<u16> = buf[rel..rel + len].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let units: Vec<u16> = buf[rel..rel + len].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
     let name = String::from_utf16_lossy(&units);
     let stem = name.strip_suffix(".exe").or_else(|| name.strip_suffix(".EXE")).unwrap_or(&name);
     Some(format!("{}:{}", ws / (1024 * 1024), stem))

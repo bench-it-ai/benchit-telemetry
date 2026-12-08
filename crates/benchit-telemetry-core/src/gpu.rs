@@ -293,34 +293,46 @@ enum RunError {
     Failed(String),
 }
 
-/// Run `prog args`, killing it after `timeout`; Ok(stdout) only for exit status 0.
-fn run_with_timeout(prog: &str, args: &[String], timeout: Duration) -> Result<String, RunError> {
-    #[cfg(unix)]
+/// Spawn `cmd`. On Unix, ETXTBSY (the binary is momentarily open for writing by a concurrent fork:
+/// an updater, or a test) is retried a few times.
+#[cfg(unix)]
+fn spawn_with_retry(cmd: &mut Command) -> std::io::Result<std::process::Child> {
     let mut attempt = 0;
-    let mut child = loop {
-        let mut cmd = Command::new(prog);
-        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0); // own group, so a timeout can kill helper processes too
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flash from a windowless daemon
-        }
+    loop {
         match cmd.spawn() {
-            Ok(c) => break c,
-            // ETXTBSY: the binary is momentarily open for writing by a concurrent fork (an updater, or a test)
-            #[cfg(unix)]
             Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && attempt < 5 => {
                 attempt += 1;
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(RunError::NotFound),
-            Err(e) => return Err(RunError::Failed(format!("spawn {prog}: {e}"))),
+            r => return r,
         }
+    }
+}
+
+#[cfg(not(unix))]
+fn spawn_with_retry(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    cmd.spawn()
+}
+
+/// Run `prog args`, killing it after `timeout`; Ok(stdout) only for exit status 0.
+fn run_with_timeout(prog: &str, args: &[String], timeout: Duration) -> Result<String, RunError> {
+    let mut cmd = Command::new(prog);
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0); // own group, so a timeout can kill helper processes too
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flash from a windowless daemon
+    }
+    let spawned = spawn_with_retry(&mut cmd);
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(RunError::NotFound),
+        Err(e) => return Err(RunError::Failed(format!("spawn {prog}: {e}"))),
     };
     // Drain both pipes on threads so a chatty child cannot fill a pipe and deadlock.
     fn drain(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
