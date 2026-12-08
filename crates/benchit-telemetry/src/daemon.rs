@@ -42,19 +42,37 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let prefix = format!(".{}.", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
     let mut tmp = tempfile::Builder::new().prefix(&prefix).suffix(".tmp").tempfile_in(dir)?;
     tmp.write_all(data)?;
-    tmp.persist(path).map_err(|e| e.error)?;
-    Ok(())
+    // On Windows a reader that did not open the file with delete sharing makes the rename fail
+    // for a moment; retry briefly instead of dropping the update.
+    let mut attempt = 0;
+    loop {
+        match tmp.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(e) if cfg!(windows) && attempt < 10 => {
+                attempt += 1;
+                tmp = e.file;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => return Err(e.error),
+        }
+    }
 }
 
-/// Create `dir` (and parents) with mode 0700 where it does not exist yet.
+/// Create `dir` (and parents) with mode 0700 where it does not exist yet. On Windows the default
+/// data directory is under `%LOCALAPPDATA%`, which is already private to the user.
 pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir)
 }
 
-/// Take an exclusive `flock` on `<dir>/daemon.lock`; the returned file must stay open.
+/// Take an exclusive lock (`flock`, or `LockFileEx` on Windows) on `<dir>/daemon.lock`; the
+/// returned file must stay open.
 pub fn lock_dir(dir: &Path) -> Result<std::fs::File> {
-    use std::os::unix::io::AsRawFd;
     let path = dir.join(paths::LOCK_FILE);
     let f = std::fs::OpenOptions::new()
         .create(true)
@@ -62,11 +80,22 @@ pub fn lock_dir(dir: &Path) -> Result<std::fs::File> {
         .write(true)
         .open(&path)
         .with_context(|| format!("opening {}", path.display()))?;
-    // SAFETY: flock on a file descriptor we own.
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    if !try_lock_exclusive(&f) {
         bail!("another benchit-telemetry daemon is already using {} (lock held on {})", dir.display(), path.display());
     }
     Ok(f)
+}
+
+#[cfg(unix)]
+fn try_lock_exclusive(f: &std::fs::File) -> bool {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: flock on a file descriptor we own.
+    unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+}
+
+#[cfg(not(unix))]
+fn try_lock_exclusive(f: &std::fs::File) -> bool {
+    f.try_lock().is_ok()
 }
 
 /// Mean GPU power/utilization over the ticks of one storage interval (GPU values are point
@@ -315,16 +344,20 @@ mod tests {
 
     #[test]
     fn write_atomic_is_private_and_leaves_no_temp() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("a.json");
         write_atomic(&p, b"{}").unwrap();
         write_atomic(&d.path().join("a.txt"), b"x").unwrap(); // used to share "a.tmp" with a.json
         assert_eq!(std::fs::read(&p).unwrap(), b"{}");
-        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 2);
     }
 
+    #[cfg(unix)]
     #[test]
     fn data_dir_is_private() {
         use std::os::unix::fs::PermissionsExt;
@@ -453,6 +486,24 @@ mod tests {
         assert!(dir.join(paths::PANEL_FILE).exists());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn write_atomic_waits_for_a_reader_without_delete_sharing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("latest.json");
+        write_atomic(&p, b"1").unwrap();
+        // like PowerShell's Get-Content: read and write sharing, but not delete
+        let reader = std::fs::OpenOptions::new().read(true).share_mode(1 | 2).open(&p).unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(reader);
+        });
+        write_atomic(&p, b"2").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"2");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn write_atomic_replaces_a_symlink_instead_of_following_it() {
         let d = tempfile::tempdir().unwrap();

@@ -32,6 +32,7 @@ pub fn remove(dir: &Path, pid: u32) {
     let _ = std::fs::remove_file(lease_path(dir, pid));
 }
 
+#[cfg(unix)]
 fn pid_alive(pid: u32) -> bool {
     // 0 and anything above i32::MAX would turn into kill(0, ..) (our process group) or a
     // negative pid (a process group, or -1 = every process), which "succeeds"
@@ -42,6 +43,28 @@ fn pid_alive(pid: u32) -> bool {
     // SAFETY: signal 0 only checks that the process exists and can be signaled.
     let r = unsafe { libc::kill(pid, 0) };
     r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    const STILL_ACTIVE: u32 = 259;
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: plain values; the handle is closed before returning.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            // a process we may not open (another user's) still exists
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(h, &mut code);
+        CloseHandle(h);
+        ok != 0 && code == STILL_ACTIVE
+    }
 }
 
 /// True if any live, unexpired lease (or the legacy `fast-until` file) is in force at `now`.

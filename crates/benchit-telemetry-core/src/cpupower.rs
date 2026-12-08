@@ -137,7 +137,7 @@ pub fn discover(root: &Path) -> (Option<PkgSource>, Option<Energy>) {
     (src, psys)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::amdgpu::fixtures::*;

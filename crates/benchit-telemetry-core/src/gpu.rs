@@ -293,28 +293,46 @@ enum RunError {
     Failed(String),
 }
 
-/// Run `prog args`, killing it after `timeout`; Ok(stdout) only for exit status 0.
-fn run_with_timeout(prog: &str, args: &[String], timeout: Duration) -> Result<String, RunError> {
-    use std::os::unix::process::CommandExt;
+/// Spawn `cmd`. On Unix, ETXTBSY (the binary is momentarily open for writing by a concurrent fork:
+/// an updater, or a test) is retried a few times.
+#[cfg(unix)]
+fn spawn_with_retry(cmd: &mut Command) -> std::io::Result<std::process::Child> {
     let mut attempt = 0;
-    let mut child = loop {
-        let spawned = Command::new(prog)
-            .args(args)
-            .process_group(0) // own group, so a timeout can kill helper processes too
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn();
-        match spawned {
-            Ok(c) => break c,
-            // ETXTBSY: the binary is momentarily open for writing by a concurrent fork (an updater, or a test)
+    loop {
+        match cmd.spawn() {
             Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && attempt < 5 => {
                 attempt += 1;
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(RunError::NotFound),
-            Err(e) => return Err(RunError::Failed(format!("spawn {prog}: {e}"))),
+            r => return r,
         }
+    }
+}
+
+#[cfg(not(unix))]
+fn spawn_with_retry(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    cmd.spawn()
+}
+
+/// Run `prog args`, killing it after `timeout`; Ok(stdout) only for exit status 0.
+fn run_with_timeout(prog: &str, args: &[String], timeout: Duration) -> Result<String, RunError> {
+    let mut cmd = Command::new(prog);
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0); // own group, so a timeout can kill helper processes too
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flash from a windowless daemon
+    }
+    let spawned = spawn_with_retry(&mut cmd);
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(RunError::NotFound),
+        Err(e) => return Err(RunError::Failed(format!("spawn {prog}: {e}"))),
     };
     // Drain both pipes on threads so a chatty child cannot fill a pipe and deadlock.
     fn drain(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
@@ -334,6 +352,7 @@ fn run_with_timeout(prog: &str, args: &[String], timeout: Duration) -> Result<St
             Ok(Some(st)) => break Ok(st),
             Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(10)),
             Ok(None) => {
+                #[cfg(unix)]
                 // SAFETY: plain kill(2) on the process group we created above.
                 unsafe {
                     libc::kill(-(child.id() as i32), libc::SIGKILL);
@@ -420,7 +439,7 @@ impl GpuPoller {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
@@ -582,5 +601,37 @@ mod tests {
         assert_eq!(g.len(), 1);
         assert_eq!(g[0].name, "GPU A");
         assert_eq!(g[0].clk_event_reasons.as_deref(), Some("0x0"));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn runs_a_program_and_returns_its_stdout() {
+        let out = run_with_timeout("cmd", &["/c".into(), "echo ok".into()], Duration::from_secs(20)).unwrap();
+        assert!(out.contains("ok"), "{out:?}");
+    }
+
+    #[test]
+    fn a_failing_program_is_reported_with_its_status() {
+        let e = run_with_timeout("cmd", &["/c".into(), "exit 3".into()], Duration::from_secs(20)).unwrap_err();
+        assert!(matches!(e, RunError::Failed(m) if m.contains("exited with")));
+    }
+
+    #[test]
+    fn a_hung_program_is_killed_after_the_timeout() {
+        let t = Instant::now();
+        let e = run_with_timeout("ping", &["-n".into(), "60".into(), "127.0.0.1".into()], Duration::from_millis(400))
+            .unwrap_err();
+        assert!(matches!(e, RunError::Timeout(_)), "{e:?}");
+        assert!(t.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_missing_program_is_not_found() {
+        let e = run_with_timeout("benchit-no-such-program", &[], Duration::from_secs(5)).unwrap_err();
+        assert!(matches!(e, RunError::NotFound));
     }
 }
