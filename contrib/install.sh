@@ -95,6 +95,28 @@ put_unit() { # name, replace-if-present
 put_unit benchit-telemetry.service 0   # may carry local flags (--panel-json, data dir): never overwritten
 [ "$PANEL" = 1 ] && put_unit benchit-panel.service 1
 
+# 2b. desktop application entry, launcher, and icon
+if [ "$PANEL" = 1 ] && [ -d "$ROOT/contrib/desktop" ]; then
+  data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
+  apps="$data_home/applications"
+  icons="$data_home/icons/hicolor/scalable/apps"
+  mkdir -p "$apps" "$icons"
+  install -m755 "$ROOT/contrib/desktop/benchit-panel-launch" "$BIN/benchit-panel-launch"
+  install -m644 "$ROOT/contrib/desktop/benchit-telemetry.svg" "$icons/benchit-telemetry.svg"
+  esc_bin="$(printf '%s' "$BIN" | sed -e 's/[\\|&]/\\&/g')"
+  esc_dir="$(printf '%s' "$DATA_DIR" | sed -e 's|^%h|'"$HOME"'|; s/[\\|&]/\\&/g')"
+  sed -e "s|@BIN@|$esc_bin|g" "$ROOT/contrib/desktop/benchit-telemetry.desktop" > "$apps/benchit-telemetry.desktop"
+  chmod 644 "$apps/benchit-telemetry.desktop"
+  sed -i "s|^export BENCHIT_TELEMETRY_DIR=.*|export BENCHIT_TELEMETRY_DIR=\"\${BENCHIT_TELEMETRY_DIR:-$esc_dir}\"|" "$BIN/benchit-panel-launch"
+  if command -v update-desktop-database >/dev/null; then
+    update-desktop-database "$apps" >/dev/null 2>&1 || true
+  fi
+  if command -v gtk-update-icon-cache >/dev/null; then
+    gtk-update-icon-cache -f -t "$data_home/icons/hicolor" >/dev/null 2>&1 || true
+  fi
+  say "installed desktop entry $apps/benchit-telemetry.desktop"
+fi
+
 # 3. start with the session. The panel needs the graphical session's variables in the manager.
 for v in DISPLAY WAYLAND_DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS; do
   if [ -n "${!v:-}" ] && ! systemctl --user show-environment | grep -q "^$v="; then

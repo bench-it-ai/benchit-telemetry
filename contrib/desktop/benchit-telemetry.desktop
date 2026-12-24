@@ -1,0 +1,20 @@
+[Desktop Entry]
+Type=Application
+Name=Benchit Telemetry
+GenericName=System Telemetry Panel
+Comment=Rust hardware telemetry logger and desktop panel
+Exec=@BIN@/benchit-panel-launch show
+Icon=benchit-telemetry
+Terminal=false
+Categories=System;Monitor;
+Keywords=telemetry;metrics;cpu;gpu;temperature;benchit;rust;
+StartupNotify=false
+Actions=Hide;Restart;
+
+[Desktop Action Hide]
+Name=Hide Panel
+Exec=@BIN@/benchit-panel-launch hide
+
+[Desktop Action Restart]
+Name=Restart Services
+Exec=@BIN@/benchit-panel-launch restart

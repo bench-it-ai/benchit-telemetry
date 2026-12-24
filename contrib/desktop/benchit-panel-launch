@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export BENCHIT_TELEMETRY_DIR="${BENCHIT_TELEMETRY_DIR:-$HOME/telemetry}"
+
+case "${1:-show}" in
+  show)
+    systemctl --user start benchit-telemetry.service benchit-panel.service
+    sleep 0.3
+    exec "$HOME/.local/bin/benchit-panel" --show
+    ;;
+  hide)
+    exec "$HOME/.local/bin/benchit-panel" --hide
+    ;;
+  restart)
+    systemctl --user restart benchit-telemetry.service benchit-panel.service
+    sleep 0.3
+    exec "$HOME/.local/bin/benchit-panel" --show
+    ;;
+  *)
+    echo "Usage: $0 {show|hide|restart}" >&2
+    exit 2
+    ;;
+esac
