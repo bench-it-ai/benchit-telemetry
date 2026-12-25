@@ -108,7 +108,7 @@ pub fn read_all(root: &Path) -> Vec<NpuReading> {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::fs;

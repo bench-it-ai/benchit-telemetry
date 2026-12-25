@@ -1,6 +1,7 @@
 # benchit-telemetry
 
-Telemetry for benchmarking on Linux GPU workstations. A logger daemon keeps a 30-day SQLite
+Telemetry for benchmarking on Linux GPU workstations, with a Windows port of the logger, API and
+CLI (see [Windows](#windows)). A logger daemon keeps a 30-day SQLite
 history and serves an HTTP JSON API. A CLI covers summaries, exports and benchmark windows, and
 panel feeds drive desktop widgets (conky and the native panel).
 
@@ -128,16 +129,54 @@ the section.
 - **AMD GPUs**: `sys/class/drm/card*/device` and its `amdgpu` hwmon (files listed in
   `amdgpu.rs`). Indices follow the NVIDIA GPUs.
 
+## Windows
+
+The logger, API and CLI (`benchit-telemetry-core` and `benchit-telemetry`) build and run on
+Windows 10/11, x86_64 and ARM64. The native panel (`benchit-panel`) stays Linux-only, so build
+with `-p benchit-telemetry` there. The readings come from Win32 calls that work for a standard
+user; the JSON, the API, `panel` output and the `latest.json` feed have the same shape as on
+Linux.
+
+```powershell
+cargo build --release -p benchit-telemetry
+.\contrib\install.ps1            # per user, no administrator rights; starts at logon
+.\contrib\install.ps1 -Uninstall # removes the task and the binary, keeps the data
+```
+
+`install.ps1` copies the exe to `%LOCALAPPDATA%\benchit-telemetry\bin` and registers a scheduled
+task that starts the daemon at logon without a console window. The data directory is
+`%LOCALAPPDATA%\benchit-telemetry` (or `%BENCHIT_TELEMETRY_DIR%` / `--dir`). Builds link the C
+runtime statically (`.cargo/config.toml`), so no redistributable is needed.
+
+| Area | Windows source |
+|---|---|
+| CPU | `GetSystemTimes` (utilization), `CallNtPowerInformation` (current clock), registry (model) |
+| Memory, swap | `GlobalMemoryStatusEx`; page file size and use from the system page file list |
+| Disk | per-volume performance counters (`IOCTL_DISK_PERFORMANCE` on each fixed volume); `GetDiskFreeSpaceExW` for usage of the system drive and `%USERPROFILE%` |
+| Network | `GetIfTable2`, hardware adapters only (no loopback, VPN or virtual switches) |
+| Battery | `GetSystemPowerStatus` and the battery state (charge, AC, watts) |
+| Other | largest process by working set, uptime, host name |
+| NVIDIA GPUs | NVML or `nvidia-smi`, as on Linux (not exercised in CI) |
+
+Not reported on Windows: temperatures, fans, CPU package power (RAPL), NPUs, AMD GPU sysfs
+data, load average and fault/swap rates. Those fields are `null`, as on a Linux machine without
+the sensor. The system drive is reported as `root` (`DISK C:` in the panel text), `%USERPROFILE%`
+as `home` when it is on another volume. `run` treats Ctrl-C, Ctrl-Break and a console close like
+SIGINT/SIGTERM: the mark is closed and the lease removed before it exits.
+
 ## Files
 
-Data directory (created `0700`; files `0600`), first match wins:
+Data directory (created `0700` on Unix; files `0600`), first match wins:
 
 1. `$BENCHIT_TELEMETRY_DIR` / `--dir`;
 2. `~/telemetry`, **only if it already contains `metrics.db`** and the standard directory does not
    (machines set up with the first layout keep their history without changes);
 3. `$XDG_STATE_HOME/benchit-telemetry`, i.e. `~/.local/state/benchit-telemetry` (new installs).
 
-A daemon holds an `flock` on `daemon.lock` there, so two daemons cannot share a directory.
+(On Windows: `$BENCHIT_TELEMETRY_DIR` / `--dir`, else `%LOCALAPPDATA%\benchit-telemetry`.)
+
+A daemon holds an `flock` (a `LockFileEx` lock on Windows) on `daemon.lock` there, so two daemons
+cannot share a directory.
 
 | File | Written | Content |
 |---|---|---|
@@ -383,7 +422,7 @@ WHERE m.name = 'llama-bench' GROUP BY g.idx;
 ## Crates
 
 * `benchit-telemetry-core`: library: `Collector`, `Snapshot` model, `Store`, panel renderers.
-* `benchit-telemetry`: binary: daemon, API (`benchit_telemetry::api::router`), CLI.
+* `benchit-telemetry`: binary: daemon, API (`benchit_telemetry::api::router`), CLI (Linux and Windows).
 * `benchit-telemetry-panel`: binary `benchit-panel`: native desktop panel.
 
 ## Development

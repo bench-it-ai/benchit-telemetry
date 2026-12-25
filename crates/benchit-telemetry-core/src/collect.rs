@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 /// Collector settings.
 #[derive(Debug, Clone)]
 pub struct CollectorConfig {
-    /// Filesystem root used to find `proc/` and `sys/` (tests point this at fixtures).
+    /// Filesystem root used to find `proc/` and `sys/` (tests point this at fixtures). On Windows
+    /// the default `/` means "this machine" and is read through Win32 calls; any other root is
+    /// read as a fixture tree.
     pub root: PathBuf,
     /// Second filesystem to report as `home` when it is a different device from `/`.
     pub home: Option<PathBuf>,
@@ -40,7 +42,7 @@ impl Default for CollectorConfig {
     fn default() -> Self {
         Self {
             root: PathBuf::from("/"),
-            home: std::env::var_os("HOME").map(PathBuf::from),
+            home: std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from),
             nvidia: true,
             amd: true,
             nvme_period: Duration::from_secs(10),
@@ -100,10 +102,19 @@ pub struct Collector {
 
 /// Short host name (`/proc/sys/kernel/hostname` up to the first dot) without building a full [`Collector`].
 pub fn hostname(root: &Path) -> String {
-    read_trim(root.join("proc/sys/kernel/hostname"))
-        .map(|h| h.split('.').next().unwrap_or("").to_string())
+    let h = read_trim(root.join("proc/sys/kernel/hostname"));
+    #[cfg(windows)]
+    let h = h.or_else(|| native_root(root).then(crate::winsys::hostname).flatten());
+    h.map(|h| h.split('.').next().unwrap_or("").to_string())
         .filter(|h| !h.is_empty())
         .unwrap_or_else(|| "localhost".into())
+}
+
+/// True when `root` means the running machine on Windows (the default `/`), as opposed to a
+/// fixture tree.
+#[cfg(windows)]
+fn native_root(root: &Path) -> bool {
+    root == Path::new("/")
 }
 
 fn read(p: impl AsRef<Path>) -> Option<String> {
@@ -133,6 +144,12 @@ impl Collector {
             .and_then(|l| l.split_once(':'))
             .map(|(_, v)| v.trim().to_string());
         let threads = cpuinfo.lines().filter(|l| l.starts_with("processor")).count();
+        #[cfg(windows)]
+        let (cpu_model, threads) = if native_root(&cfg.root) {
+            (cpu_model.or_else(crate::winsys::cpu_model), crate::winsys::cpu_threads().max(threads))
+        } else {
+            (cpu_model, threads)
+        };
         let temps = discover_temps(&cfg.root.join("sys/class/hwmon"));
         let (pkg, psys) = cpupower::discover(&cfg.root);
         let nvidia_slots = crate::gpu::nvidia_pci(&cfg.root).len() as u32;
@@ -198,7 +215,7 @@ impl Collector {
         // CPU
         s.cpu.model = self.cpu_model.clone();
         s.cpu.threads = self.threads;
-        cur.cpu = read(self.p("proc/stat")).as_deref().and_then(parse::proc_stat_cpu);
+        cur.cpu = self.cpu_counters();
         s.cpu.mhz = self.cpu_mhz();
         if let Some((a, b, c)) = read(self.p("proc/loadavg")).as_deref().and_then(parse::loadavg) {
             (s.cpu.load1, s.cpu.load5, s.cpu.load15) = (Some(a), Some(b), Some(c));
@@ -238,12 +255,20 @@ impl Collector {
             s.mem.swap_used_mb = Some((t - f).max(0.0));
         }
         cur.vm = parse::vmstat(&read(self.p("proc/vmstat")).unwrap_or_default());
+        #[cfg(windows)]
+        if native_root(&self.cfg.root) {
+            self.native_memory(&mut s);
+        }
 
         // Disk + filesystems
         let block = self.p("sys/block");
         cur.disk = parse::diskstats(&read(self.p("proc/diskstats")).unwrap_or_default(), |n| {
             block.join(n).join("device").exists()
         });
+        #[cfg(windows)]
+        if native_root(&self.cfg.root) {
+            cur.disk = crate::winsys::disks();
+        }
         s.disk.filesystems = self.filesystems();
 
         // Network
@@ -251,6 +276,10 @@ impl Collector {
         cur.net = parse::net_dev(&read(self.p("proc/net/dev")).unwrap_or_default(), |n| {
             netdir.join(n).join("device").exists()
         });
+        #[cfg(windows)]
+        if native_root(&self.cfg.root) {
+            cur.net = crate::winsys::net();
+        }
         // NPUs first: their busy % is derived from counters in `fill_rates`
         for r in npu::read_all(&self.cfg.root) {
             if let Some(us) = r.busy_us {
@@ -281,14 +310,30 @@ impl Collector {
         recompute_totals(&mut s);
         s.fans = fans(&self.p("sys/class/hwmon"));
         s.battery = battery(&self.p("sys/class/power_supply"));
+        #[cfg(windows)]
+        if native_root(&self.cfg.root) {
+            s.battery = crate::winsys::battery();
+        }
         if self.cfg.top_process {
             let stale = self.top_proc.as_ref().is_none_or(|(t, _)| t.elapsed() >= self.cfg.top_process_period);
             if stale {
-                self.top_proc = Some((Instant::now(), top_process(&self.p("proc"))));
+                #[cfg(windows)]
+                let top = if native_root(&self.cfg.root) {
+                    crate::winsys::top_process()
+                } else {
+                    top_process(&self.p("proc"))
+                };
+                #[cfg(not(windows))]
+                let top = top_process(&self.p("proc"));
+                self.top_proc = Some((Instant::now(), top));
             }
             s.top_proc = self.top_proc.as_ref().and_then(|(_, v)| v.clone());
         }
         s.uptime_s = read(self.p("proc/uptime")).and_then(|u| u.split_whitespace().next().and_then(|x| x.parse().ok()));
+        #[cfg(windows)]
+        if native_root(&self.cfg.root) {
+            s.uptime_s = Some(crate::winsys::uptime_s());
+        }
         s.flags = self.flags(&s);
         self.prev = Some(cur);
         s
@@ -403,7 +448,37 @@ impl Collector {
         self.sample()
     }
 
+    fn cpu_counters(&self) -> Option<(u64, u64)> {
+        #[cfg(windows)]
+        if native_root(&self.cfg.root) {
+            return crate::winsys::cpu_times();
+        }
+        read(self.p("proc/stat")).as_deref().and_then(parse::proc_stat_cpu)
+    }
+
+    /// Memory and swap from `GlobalMemoryStatusEx` and the page file list (same units and rounding
+    /// as the `/proc/meminfo` path).
+    #[cfg(windows)]
+    fn native_memory(&self, s: &mut Snapshot) {
+        let mb = |b: u64| round(b as f64 / (1024.0 * 1024.0), 0);
+        if let Some((total, avail)) = crate::winsys::memory() {
+            s.mem.total_mb = Some(mb(total));
+            s.mem.avail_mb = Some(mb(avail));
+            if total > 0 {
+                s.mem.used_pct = Some(round(100.0 - 100.0 * avail as f64 / total as f64, 1));
+            }
+        }
+        if let Some((total, used)) = crate::winsys::swap() {
+            s.mem.swap_total_mb = Some(mb(total));
+            s.mem.swap_used_mb = Some(mb(used.min(total)));
+        }
+    }
+
     fn cpu_mhz(&self) -> Option<f64> {
+        #[cfg(windows)]
+        if native_root(&self.cfg.root) {
+            return crate::winsys::cpu_mhz().map(|m| round(m, 0));
+        }
         let dir = self.p("sys/devices/system/cpu");
         let mut sum = 0u64;
         let mut n = 0u64;
@@ -433,9 +508,20 @@ impl Collector {
 
     fn filesystems(&self) -> Vec<Filesystem> {
         let mut out = Vec::new();
-        let root_dev = statfs(&self.cfg.root).map(|(d, ..)| d);
-        if let Some((_, used, total, avail)) = statfs(&self.cfg.root) {
-            out.push(fs_entry("root", "/", used, total, avail));
+        // on Windows the "root" filesystem is the system drive
+        #[cfg(windows)]
+        let (root, root_label) = if native_root(&self.cfg.root) {
+            let r = crate::winsys::system_root();
+            let label = r.to_string_lossy().into_owned();
+            (r, label)
+        } else {
+            (self.cfg.root.clone(), "/".to_string())
+        };
+        #[cfg(not(windows))]
+        let (root, root_label) = (self.cfg.root.clone(), String::from("/"));
+        let root_dev = statfs(&root).map(|(d, ..)| d);
+        if let Some((_, used, total, avail)) = statfs(&root) {
+            out.push(fs_entry("root", &root_label, used, total, avail));
         }
         if let Some(home) = &self.cfg.home {
             if let Some((dev, used, total, avail)) = statfs(home) {
@@ -478,6 +564,13 @@ fn fs_entry(role: &str, path: &str, used: u64, total: u64, avail: u64) -> Filesy
 }
 
 /// `(device id, used bytes, total bytes, bytes available to non-root)` for the filesystem holding `path`.
+#[cfg(windows)]
+fn statfs(path: &Path) -> Option<(u64, u64, u64, u64)> {
+    crate::winsys::statfs(path)
+}
+
+/// `(device id, used bytes, total bytes, bytes available to non-root)` for the filesystem holding `path`.
+#[cfg(unix)]
 fn statfs(path: &Path) -> Option<(u64, u64, u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
@@ -670,8 +763,11 @@ pub fn recompute_totals(s: &mut Snapshot) {
 }
 
 fn top_process(proc_dir: &Path) -> Option<String> {
+    #[cfg(unix)]
     // SAFETY: sysconf has no preconditions; it only reads a system constant.
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+    #[cfg(not(unix))]
+    let page = 4096u64;
     let mut best: Option<(u64, String)> = None;
     for e in fs::read_dir(proc_dir).ok()?.flatten() {
         let name = e.file_name();
@@ -698,6 +794,30 @@ mod tests {
         let p = root.join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, content).unwrap();
+    }
+
+    /// The default root on Windows means "this machine": every reading comes from Win32.
+    #[cfg(windows)]
+    #[test]
+    fn native_windows_sample_reports_this_machine() {
+        let mut c = Collector::new(CollectorConfig { nvidia: false, amd: false, ..Default::default() });
+        let s = c.sample_with_rates(Duration::from_millis(600));
+        assert!(!s.host.is_empty() && s.host != "localhost", "{}", s.host);
+        assert!(s.cpu.threads >= 1);
+        assert!(s.cpu.model.as_deref().is_some_and(|m| !m.is_empty()));
+        assert!(s.cpu.util_pct.is_some_and(|u| (0.0..=100.0).contains(&u)), "{:?}", s.cpu.util_pct);
+        assert!(s.mem.total_mb.is_some_and(|t| t > 256.0));
+        assert!(s.mem.used_pct.is_some_and(|u| (0.0..=100.0).contains(&u)));
+        assert!(s.mem.swap_total_mb.is_some());
+        let root = s.fs("root").expect("system drive");
+        assert!(root.path.ends_with(":\\") && root.total_gb > 1.0, "{root:?}");
+        assert!(s.disk.read_mbs.is_some() && s.disk.write_mbs.is_some() && s.disk.busy_pct.is_some());
+        assert!(s.net.rx_mbs.is_some() && s.net.tx_mbs.is_some());
+        assert!(s.uptime_s.is_some_and(|u| u > 0.0));
+        assert!(s.top_proc.as_deref().is_some_and(|p| p.contains(':')));
+        // and the panel text built from it names the drive instead of "/"
+        let text = crate::panel::text(&s, 200);
+        assert!(text.contains("DISK C:") || text.contains("DISK D:"), "{text}");
     }
 
     #[test]
@@ -825,6 +945,7 @@ mod tests {
         assert_eq!((stored.cpu.util_pct, stored.net.rx_mbs, stored.disk.read_mbs), (None, None, None));
     }
 
+    #[cfg(unix)]
     #[test]
     fn unreadable_rapl_zones_lists_root_only_counters() {
         use std::os::unix::fs::PermissionsExt;
@@ -847,6 +968,8 @@ mod tests {
         fs::set_permissions(&e, fs::Permissions::from_mode(0o644)).unwrap();
     }
 
+    // the fixture directories have colons in their names, which Windows file names cannot
+    #[cfg(unix)]
     #[test]
     fn rapl_wrap_without_range_skips_the_sample() {
         let d = tempfile::tempdir().unwrap();
@@ -930,6 +1053,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn amd_apu_package_power_comes_from_the_igpu_socket_sensor() {
         let d = tempfile::tempdir().unwrap();
@@ -955,6 +1079,7 @@ mod tests {
         assert_eq!(st2.cpu.pkg_w, Some(30.5));
     }
 
+    #[cfg(unix)]
     #[test]
     fn strix_point_layout_is_an_apu_and_the_igpu_is_not_summed() {
         let d = tempfile::tempdir().unwrap();
@@ -1027,6 +1152,7 @@ mod tests {
         assert_eq!(s2.est_total_w, Some(70.0));
     }
 
+    #[cfg(unix)]
     #[test]
     fn npu_busy_percent_is_derived_from_the_counter() {
         let d = tempfile::tempdir().unwrap();

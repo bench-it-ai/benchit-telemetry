@@ -9,12 +9,34 @@ use std::path::{Path, PathBuf};
 ///    does not (so machines deployed with the first layout keep their history without any flags);
 /// 3. `$XDG_STATE_HOME/benchit-telemetry`, i.e. `~/.local/state/benchit-telemetry` (the default
 ///    for new installs).
+///
+/// On Windows: `%BENCHIT_TELEMETRY_DIR%`, else `%LOCALAPPDATA%\benchit-telemetry`.
 pub fn default_dir() -> PathBuf {
-    resolve_dir(
-        std::env::var_os("BENCHIT_TELEMETRY_DIR"),
-        std::env::var_os("XDG_STATE_HOME"),
-        std::env::var_os("HOME").map(PathBuf::from),
-    )
+    let explicit = std::env::var_os("BENCHIT_TELEMETRY_DIR");
+    if cfg!(windows) {
+        resolve_dir_windows(
+            explicit,
+            std::env::var_os("LOCALAPPDATA"),
+            std::env::var_os("USERPROFILE").map(PathBuf::from),
+        )
+    } else {
+        resolve_dir(explicit, std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME").map(PathBuf::from))
+    }
+}
+
+/// Pure form of the Windows [`default_dir`] (for tests).
+pub fn resolve_dir_windows(
+    explicit: Option<OsString>,
+    local_app_data: Option<OsString>,
+    profile: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(d) = explicit.filter(|d| !d.is_empty()) {
+        return PathBuf::from(d);
+    }
+    match local_app_data.filter(|d| !d.is_empty()) {
+        Some(l) => PathBuf::from(l).join("benchit-telemetry"),
+        None => profile.unwrap_or_else(|| PathBuf::from(".")).join("AppData").join("Local").join("benchit-telemetry"),
+    }
 }
 
 /// Pure form of [`default_dir`] (for tests).
@@ -48,7 +70,7 @@ pub const PANEL_FILE: &str = "latest.json";
 pub const FAST_FILE: &str = "fast-until";
 /// Fast-mode leases, one file per `run` process (`<pid>` containing an expiry unix time).
 pub const FAST_LEASE_DIR: &str = "fast-until.d";
-/// Held with `flock` by the running daemon so two cannot share a directory.
+/// Held with `flock` (`LockFileEx` on Windows) by the running daemon so two cannot share a directory.
 pub const LOCK_FILE: &str = "daemon.lock";
 /// Directory under the data dir for panel/CLI history exports.
 pub const EXPORTS_DIR: &str = "exports";
@@ -73,6 +95,19 @@ mod tests {
         assert_eq!(
             resolve_dir(None, Some("/state".into()), Some(h.path().to_path_buf())),
             PathBuf::from("/state/benchit-telemetry")
+        );
+    }
+
+    #[test]
+    fn windows_dir_defaults_to_local_app_data() {
+        assert_eq!(resolve_dir_windows(Some("D:\\t".into()), Some("C:\\L".into()), None), PathBuf::from("D:\\t"));
+        assert_eq!(
+            resolve_dir_windows(None, Some("C:\\L".into()), None),
+            PathBuf::from("C:\\L").join("benchit-telemetry")
+        );
+        assert_eq!(
+            resolve_dir_windows(None, Some("".into()), Some(PathBuf::from("P"))),
+            PathBuf::from("P").join("AppData").join("Local").join("benchit-telemetry")
         );
     }
 

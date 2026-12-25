@@ -115,11 +115,10 @@ impl PanelPrefs {
 
     /// Path of `panel.toml` on this machine.
     pub fn path() -> PathBuf {
-        Self::config_dir(
-            std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).as_deref(),
-            std::env::var_os("HOME").map(PathBuf::from).as_deref(),
-        )
-        .join(CONFIG_FILE_NAME)
+        // on Windows the per-user config home is %APPDATA%
+        let xdg = std::env::var_os("XDG_CONFIG_HOME").or_else(|| std::env::var_os("APPDATA").filter(|_| cfg!(windows)));
+        Self::config_dir(xdg.map(PathBuf::from).as_deref(), std::env::var_os("HOME").map(PathBuf::from).as_deref())
+            .join(CONFIG_FILE_NAME)
     }
 
     /// Path of the pre-toml JSON file on this machine.
@@ -265,9 +264,12 @@ mod tests {
             hidden: true,
         };
         p.save_to(&toml_path).unwrap();
-        let mode = std::fs::metadata(&toml_path).unwrap().permissions();
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(mode.mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&toml_path).unwrap().permissions();
+            assert_eq!(mode.mode() & 0o777, 0o600);
+        }
         let loaded = PanelPrefs::load_from(&toml_path, &d.path().join("missing.json"));
         assert_eq!(loaded, p);
     }

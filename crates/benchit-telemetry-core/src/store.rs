@@ -480,21 +480,15 @@ impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            use std::os::unix::fs::DirBuilderExt;
             if !dir.exists() {
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(dir)
-                    .with_context(|| format!("creating {}", dir.display()))?;
+                create_private_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
             }
         }
         let new = !path.exists();
         if new {
             // create the file 0600 up front (SQLite gives -wal/-shm the same mode), so the history
             // is never readable by others, not even between creation and the chmod below
-            use std::os::unix::fs::OpenOptionsExt;
-            match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+            match create_new_private(&path) {
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
@@ -546,10 +540,7 @@ impl Store {
         // be reused by a new (possibly incomplete) file, but the new file has a new birth time.
         // Without a birth time (filesystems that don't record one) nothing is cached.
         static CURRENT: std::sync::Mutex<Vec<(u64, u64, std::time::SystemTime)>> = std::sync::Mutex::new(Vec::new());
-        let id = {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::metadata(&path).ok().and_then(|m| Some((m.dev(), m.ino(), m.created().ok()?)))
-        };
+        let id = file_identity(&path);
         let known = id.is_some_and(|id| CURRENT.lock().is_ok_and(|c| c.contains(&id)));
         if version < SCHEMA_VERSION || !(known || schema_is_current(&conn)?) {
             return Err(Unavailable(
@@ -1191,20 +1182,15 @@ pub fn export_to_dir(
     kind: crate::prefs::ExportKind,
     now: i64,
 ) -> Result<PathBuf> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let dir = data_dir.join(crate::paths::EXPORTS_DIR);
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)
-        .with_context(|| format!("create {}", dir.display()))?;
+    create_private_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let stem = format!("telemetry-{tag}-{}", crate::timefmt::compact_utc(now));
     // created 0600 and never through an existing file or symlink; `-2`, `-3`, ... on a clash
     let mut created = None;
     for i in 1..100 {
         let name = if i == 1 { format!("{stem}.{}", kind.ext()) } else { format!("{stem}-{i}.{}", kind.ext()) };
         let p = dir.join(name);
-        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&p) {
+        match create_new_private(&p) {
             Ok(f) => {
                 created = Some((p, f));
                 break;
@@ -1237,10 +1223,54 @@ fn csv_escape(s: &str) -> String {
     }
 }
 
-/// Make a freshly created data file private (0600).
+/// Make a freshly created data file private (0600). On Windows the per-user data directory
+/// (`%LOCALAPPDATA%`) already limits access to the user, so there is nothing to change.
 fn restrict_file(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// `create_dir_all`, with mode 0700 for the directories it creates on Unix.
+fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir)
+}
+
+/// Create a new file for writing, mode 0600 on Unix, failing if it exists.
+fn create_new_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(path)
+}
+
+/// Device, inode and birth time of `path`, where the platform has them (nothing is cached
+/// without one).
+fn file_identity(path: &Path) -> Option<(u64, u64, std::time::SystemTime)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().and_then(|m| Some((m.dev(), m.ino(), m.created().ok()?)))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// Result of [`parse_time`].
@@ -1557,6 +1587,7 @@ mod tests {
         assert_eq!(r.forecast.kind, "recent_average");
     }
 
+    #[cfg(unix)]
     #[test]
     fn database_files_are_private() {
         use std::os::unix::fs::PermissionsExt;
@@ -1847,9 +1878,12 @@ mod tests {
         assert_eq!(path.file_name().unwrap(), "telemetry-1h-19700101T000000Z.csv");
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("local_time,ts,host,"));
-        let mode = std::fs::metadata(&path).unwrap().permissions();
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(mode.mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions();
+            assert_eq!(mode.mode() & 0o777, 0o600);
+        }
 
         let path = export_to_dir(&s, d.path(), 0, 2_000_000, "24h", crate::prefs::ExportKind::Json, 0).unwrap();
         assert_eq!(path.extension().unwrap(), "json");
@@ -1884,6 +1918,7 @@ mod tests {
         assert_eq!(s.device_count(DeviceTable::Nvme, 0, 2_000_000, None).unwrap(), 0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn new_database_is_private_from_the_start() {
         use std::os::unix::fs::PermissionsExt;
@@ -1911,6 +1946,7 @@ mod tests {
         assert_eq!(v[2]["ts"], 1_000_020);
     }
 
+    #[cfg(unix)]
     #[test]
     fn export_to_dir_never_overwrites_or_follows_links() {
         let d = tempfile::tempdir().unwrap();

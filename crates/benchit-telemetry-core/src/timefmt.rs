@@ -24,6 +24,7 @@ pub fn parse_duration(s: &str) -> Option<f64> {
 }
 
 /// UTC timestamp `YYYYMMDDThhmmssZ` for export filenames.
+#[cfg(unix)]
 pub fn compact_utc(ts: i64) -> String {
     let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
     let t = ts as libc::time_t;
@@ -45,6 +46,30 @@ pub fn compact_utc(ts: i64) -> String {
     }
 }
 
+/// UTC timestamp `YYYYMMDDThhmmssZ` for export filenames.
+#[cfg(not(unix))]
+pub fn compact_utc(ts: i64) -> String {
+    compact_utc_portable(ts)
+}
+
+/// Same output without libc, from the civil-date arithmetic (used where `gmtime_r` does not exist).
+#[cfg_attr(unix, allow(dead_code))]
+fn compact_utc_portable(ts: i64) -> String {
+    // days since 1970-01-01 to a civil date (Howard Hinnant's algorithm)
+    let days = ts.div_euclid(86_400);
+    let secs = ts.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z", secs / 3600, secs % 3600 / 60, secs % 60)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,5 +88,23 @@ mod tests {
     fn compact_utc_epoch() {
         assert_eq!(compact_utc(0), "19700101T000000Z");
         assert_eq!(compact_utc(1_000_000_000), "20010909T014640Z");
+    }
+
+    #[test]
+    fn portable_compact_utc_matches() {
+        for ts in [0, 59, 86_399, 951_782_400, 1_000_000_000, 1_709_251_199, 1_796_700_000, 4_102_444_800] {
+            let want = match ts {
+                0 => "19700101T000000Z",
+                59 => "19700101T000059Z",
+                86_399 => "19700101T235959Z",
+                951_782_400 => "20000229T000000Z",
+                1_000_000_000 => "20010909T014640Z",
+                1_709_251_199 => "20240229T235959Z",
+                1_796_700_000 => "20261208T032000Z",
+                _ => "21000101T000000Z",
+            };
+            assert_eq!(compact_utc_portable(ts), want, "{ts}");
+            assert_eq!(compact_utc(ts), want, "{ts}");
+        }
     }
 }

@@ -42,6 +42,16 @@ fn wait_exit(mut c: Child) -> std::process::ExitStatus {
     }
 }
 
+/// `cmd` arguments of a command that exits with `code`.
+fn exit_with(code: i32) -> Vec<String> {
+    let line = format!("exit {code}");
+    if cfg!(windows) {
+        vec!["cmd".into(), "/c".into(), line]
+    } else {
+        vec!["sh".into(), "-c".into(), line]
+    }
+}
+
 /// Make the directory look like a daemon is feeding it, so `run` takes a lease.
 fn fake_fresh_feed(dir: &Path) {
     let ts = benchit_telemetry_core::timefmt::now();
@@ -52,7 +62,7 @@ fn fake_fresh_feed(dir: &Path) {
 #[test]
 fn run_reports_the_childs_exit_code_and_closes_the_mark() {
     let d = tempfile::tempdir().unwrap();
-    let st = cmd(d.path()).args(["run", "job", "--", "sh", "-c", "exit 7"]).output().unwrap();
+    let st = cmd(d.path()).args(["run", "job", "--"]).args(exit_with(7)).output().unwrap();
     assert_eq!(st.status.code(), Some(7));
     let err = String::from_utf8_lossy(&st.stderr);
     assert!(err.contains("no daemon is feeding"), "must warn when nothing records: {err}");
@@ -67,11 +77,21 @@ fn run_reports_the_childs_exit_code_and_closes_the_mark() {
 fn run_without_a_daemon_is_fast() {
     let d = tempfile::tempdir().unwrap();
     let t = Instant::now();
-    let st = cmd(d.path()).args(["run", "quick", "--", "true"]).output().unwrap();
+    let st = cmd(d.path()).args(["run", "quick", "--"]).args(exit_with(0)).output().unwrap();
     assert_eq!(st.status.code(), Some(0));
     assert!(t.elapsed() < Duration::from_secs(3), "no fixed 2x2.5 s sleeps when no daemon is running");
 }
 
+#[cfg(windows)]
+#[test]
+fn run_reports_a_missing_command_as_127() {
+    let d = tempfile::tempdir().unwrap();
+    let st = cmd(d.path()).args(["run", "nf", "--", "C:\\nonexistent\\binary.exe"]).output().unwrap();
+    assert_eq!(st.status.code(), Some(127));
+    assert!(marks(d.path()).iter().all(|m| m.t_end.is_some()), "failed starts still close their mark");
+}
+
+#[cfg(unix)]
 #[test]
 fn run_distinguishes_missing_and_unexecutable_commands() {
     let d = tempfile::tempdir().unwrap();
@@ -84,6 +104,7 @@ fn run_distinguishes_missing_and_unexecutable_commands() {
     assert!(marks(d.path()).iter().all(|m| m.t_end.is_some()), "failed starts still close their mark");
 }
 
+#[cfg(unix)]
 #[test]
 fn run_stores_the_command_line_quoted() {
     let d = tempfile::tempdir().unwrap();
@@ -92,10 +113,12 @@ fn run_stores_the_command_line_quoted() {
     assert_eq!(m[0].cmd.as_deref(), Some("sh -c 'echo '\\''a b'\\'''"));
 }
 
+#[cfg(unix)]
 fn spawn_run_sleeping(dir: &Path, name: &str) -> Child {
     cmd(dir).args(["run", name, "--", "sleep", "60"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap()
 }
 
+#[cfg(unix)]
 fn signal_survives(sig: i32, expect_exit: i32, expect_note: &str) {
     let d = tempfile::tempdir().unwrap();
     fake_fresh_feed(d.path());
@@ -117,21 +140,62 @@ fn signal_survives(sig: i32, expect_exit: i32, expect_note: &str) {
     assert_eq!(leases(d.path()), 0, "the lease must be removed");
 }
 
+#[cfg(unix)]
 #[test]
 fn run_survives_sigint_and_cleans_up() {
     signal_survives(libc::SIGINT, 130, "SIGINT");
 }
 
+#[cfg(unix)]
 #[test]
 fn run_survives_sigterm_and_cleans_up() {
     signal_survives(libc::SIGTERM, 143, "SIGTERM");
 }
 
+#[cfg(unix)]
 #[test]
 fn run_survives_sighup() {
     signal_survives(libc::SIGHUP, 129, "SIGHUP");
 }
 
+/// Ctrl-Break (the one console event that can target a single process group) must not kill `run`:
+/// the mark is closed, the lease removed, and the exit code is 130 like SIGINT on Linux.
+#[cfg(windows)]
+#[test]
+fn run_survives_ctrl_break_and_cleans_up() {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Console::{GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT};
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+    let d = tempfile::tempdir().unwrap();
+    fake_fresh_feed(d.path());
+    let child = cmd(d.path())
+        // a console program with no handler of its own, so Ctrl-Break ends it by default
+        .args(["run", "brk", "--", BIN, "serve", "--listen", "127.0.0.1:0", "--read-only"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    wait_for("lease", || leases(d.path()) == 1);
+    wait_for("open mark", || marks(d.path()).iter().any(|m| m.t_end.is_none()));
+    std::thread::sleep(Duration::from_secs(3)); // past the pre-start wait, so the command is running
+                                                // SAFETY: plain values; fails (0) when this process has no console, e.g. under some CI runners.
+    if unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) } == 0 {
+        eprintln!("no console to send Ctrl-Break to; skipping");
+        let mut child = child;
+        let _ = child.kill();
+        return;
+    }
+    let st = wait_exit(child);
+    assert_eq!(st.code(), Some(130), "run must survive Ctrl-Break and exit 128 + SIGINT");
+    let m = marks(d.path());
+    assert!(m[0].t_end.is_some(), "the mark must be closed");
+    assert_eq!(m[0].exit_code, Some(130));
+    assert_eq!(leases(d.path()), 0, "the lease must be removed");
+}
+
+#[cfg(unix)]
 #[test]
 fn a_child_killed_by_a_signal_exits_128_plus_signal() {
     let d = tempfile::tempdir().unwrap();
@@ -208,6 +272,7 @@ fn newer_database_is_refused_not_downgraded() {
     assert_eq!(v, 77, "untouched");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_signal_during_the_pre_start_wait_still_closes_everything() {
     let d = tempfile::tempdir().unwrap();

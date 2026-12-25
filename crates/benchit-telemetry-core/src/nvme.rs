@@ -75,6 +75,7 @@ pub fn parse_smart_log(buf: &[u8]) -> Option<(Option<f64>, Vec<NvmeSensor>)> {
 
 /// Read the SMART log of `/dev/<ctrl>` through `NVME_IOCTL_ADMIN_CMD`. `None` on any failure
 /// (typically EACCES without root).
+#[cfg(unix)]
 fn smart_ioctl(dev: &Path) -> Option<Vec<u8>> {
     use std::os::fd::AsRawFd;
     #[repr(C)]
@@ -118,6 +119,12 @@ fn smart_ioctl(dev: &Path) -> Option<Vec<u8>> {
     // at a live 512-byte buffer for the whole call; the fd stays open until the ioctl returns.
     let rc = unsafe { libc::ioctl(f.as_raw_fd(), NVME_IOCTL_ADMIN_CMD as _, &mut cmd as *mut AdminCmd) };
     (rc == 0).then_some(buf)
+}
+
+/// No NVMe pass-through off Linux; the controller temperatures stay unreported.
+#[cfg(not(unix))]
+fn smart_ioctl(_dev: &Path) -> Option<Vec<u8>> {
+    None
 }
 
 /// Stateful NVMe reader: hwmon first, SMART ioctl for controllers without hwmon.
@@ -171,7 +178,7 @@ pub fn hottest(drives: &[Nvme]) -> Option<f64> {
         .reduce(f64::max)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::fs;
